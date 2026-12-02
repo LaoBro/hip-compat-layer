@@ -5,6 +5,7 @@
 | 包 | hip-compat-layer（HIP SDK 兼容层），v1.0 / 2026-12-03 |
 | 适用 | 已验证：Windows + HIP SDK **5.7**（基准 gfx906）+ PyTorch 2.10.0；**HIP 6.0 适配进行中** |
 | 立场 | **非官方项目，与 AMD 无关**。HIP / ROCm 是 Advanced Micro Devices, Inc. 的产品名称 |
+| 许可 | MIT（第三方文件的许可另见 `NOTICE.md`） |
 | 自检 | `pwsh -File verify.ps1`（无参数即可，退出码 0 = 通过；31 个必需文件） |
 | 规模 | 18 个 hipblaslt 头、5 个链接期桩、1 个源码 patch + 9 个 override |
 
