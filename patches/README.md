@@ -19,7 +19,7 @@ patches/
 git clone --branch v2.10.0 https://github.com/pytorch/pytorch D:\TheRock-probe\torch210
 # 跑 hipify（tools/amd_build/build_amd.py 或官方的 hipify 流程），产出 aten/src/ATen/hip、c10/hip 等
 
-cd D:\TheRock-probe\rocm-compat\patches
+cd D:\TheRock-probe\hip-compat-layer\patches
 .\apply-torch210-patches.ps1 -Verify     # 先看会改什么
 .\apply-torch210-patches.ps1             # 应用（重复执行无副作用）
 

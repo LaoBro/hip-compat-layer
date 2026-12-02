@@ -1,0 +1,44 @@
+name: verify
+
+# 两个 job 都不需要 GPU、不需要 ROCm SDK，几十秒跑完。
+# 目的：防止"层自身退化"（删桩、改垫片、动 .bat 换行、CMake 接线断开）。
+# 端到端验证（真编 PyTorch、链接、数值）只能在有 HIP SDK 的机器上做，不在这里。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  contract:
+    name: 层契约（verify.ps1）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 自检（无 SDK 模式）
+        shell: pwsh
+        run: pwsh -NoProfile -File ./verify.ps1 -Fast -SkipSdk
+
+  stubs:
+    name: 桩能否独立编译（MSVC）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 用 cl 编自包含的桩
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -property installationPath
+          if (-not $vs) { throw "找不到 Visual Studio C++ 工具链" }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          # 只编这两个：其余三个桩依赖构建期才有的头
+          #   hipblaslt_stub.cpp → 需要 SDK 的 <hip/hip_bfloat16.h> 等
+          #   miopen_ops_stub.cpp → 需要 ATen
+          #   pystub.c → 需要 Python.h
+          cmd /c "call `"$vcvars`" >nul && cl /nologo /c /EHsc /std:c++17 /utf-8 /I include src\hipblas_batched_stub.cpp src\ocml_host_shim.cpp"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

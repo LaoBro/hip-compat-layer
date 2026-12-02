@@ -26,6 +26,7 @@ param(
   [switch]$Fast,
   [switch]$Full,
   [switch]$Recompile,
+  [switch]$SkipSdk,
   [int]$DeviceSample = 4,
   [int]$Throttle = 4,
   [string]$SrcDir = '',
@@ -47,6 +48,19 @@ $BuildDir = $BuildDir.Trim().TrimEnd('\', '/')
 $HipPath = ($HipPath.Trim() -replace '\\', '/').TrimEnd('/')
 $compatLeaf = Split-Path $CompatDir -Leaf   # 层目录可能被改名，构建树里的字符串匹配不能写死 rocm-compat
 $isPS7 = $PSVersionTable.PSVersion.Major -ge 7   # 第 5 节用 ForEach-Object -Parallel，5.1 跑不了
+
+function Get-RealDir([string]$p) {
+  # 把 junction / symlink 解析成真实目录，用来判断"两个不同名字是不是同一个层"
+  if (-not $p) { return '' }
+  try {
+    $i = Get-Item -LiteralPath $p -ErrorAction Stop
+    if ($i.LinkType -and $i.Target) {
+      $t = @($i.Target)[0]
+      if (Test-Path -LiteralPath $t) { return (Get-Item -LiteralPath $t).FullName.TrimEnd('\', '/') }
+    }
+    return $i.FullName.TrimEnd('\', '/')
+  } catch { return $p.TrimEnd('\', '/') }
+}
 
 function Section($name) { "" ; "== $name " + ("=" * [Math]::Max(0, 60 - $name.Length)) }
 function Pass($msg) { "  PASS  $msg" }
@@ -103,16 +117,25 @@ $env:HIP_PLATFORM = 'amd'
 if (-not $env:PYTORCH_ROCM_ARCH) { $env:PYTORCH_ROCM_ARCH = 'gfx906' }
 $env:HIP_DEVICE_LIB_PATH = "$HipPath/amdgcn/bitcode"
 
-if (Test-Path "$HipPath/include/hip/hip_version.h") { Pass "HIP SDK 头文件存在：$HipPath/include" } else { Fail "找不到 $HipPath/include/hip/hip_version.h（用 -HipPath 指定 SDK 根目录）" }
-if (Test-Path "$($env:HIP_DEVICE_LIB_PATH)\ocml.bc") { Pass "device lib 存在：$env:HIP_DEVICE_LIB_PATH" } else { Warn "device lib 路径可疑：$env:HIP_DEVICE_LIB_PATH 下没有 ocml.bc" }
-if (Test-Path "$HipPath/bin/clang++.exe") { Pass 'clang++ 存在' } else { Fail "找不到 $HipPath/bin/clang++.exe" }
+$sdkOk = [bool](Test-Path "$HipPath/include/hip/hip_version.h")
+if ($SkipSdk) {
+  Skip "SDK 相关检查（-SkipSdk）：不验环境，只验层自身，可在没有 ROCm 的机器/CI 上跑"
+} else {
+  if ($sdkOk) { Pass "HIP SDK 头文件存在：$HipPath/include" } else { Fail "找不到 $HipPath/include/hip/hip_version.h（用 -HipPath 指定 SDK 根目录）" }
+  if (Test-Path "$($env:HIP_DEVICE_LIB_PATH)\ocml.bc") { Pass "device lib 存在：$env:HIP_DEVICE_LIB_PATH" } else { Warn "device lib 路径可疑：$env:HIP_DEVICE_LIB_PATH 下没有 ocml.bc" }
+  if (Test-Path "$HipPath/bin/clang++.exe") { Pass 'clang++ 存在' } else { Fail "找不到 $HipPath/bin/clang++.exe" }
+}
 if (-not $SrcDir) { "  INFO  未指定 -SrcDir：只验层本身，跳过源码树/构建树相关检查" }
 elseif (Test-Path $SrcDir) { Pass "源码树：$SrcDir" } else { Fail "源码树不存在：$SrcDir" }
 if (Test-Path $CompatDir) { Pass "兼容层：$CompatDir" } else { Fail "兼容层不存在：$CompatDir" }
 
-$ver = Get-Content "$HipPath/include/hip/hip_version.h" | Select-String 'HIP_VERSION_(MAJOR|MINOR|PATCH)\s+\d+' |
-  ForEach-Object { ($_.Line -replace '#define\s+HIP_VERSION_(MAJOR|MINOR|PATCH)\s+', '') -replace '\s+', '' }
-"  INFO  HIP 版本宏（major/minor/patch）= " + ($ver -join ' / ') + "   架构=$env:PYTORCH_ROCM_ARCH"
+if ($sdkOk) {
+  $ver = Get-Content "$HipPath/include/hip/hip_version.h" | Select-String 'HIP_VERSION_(MAJOR|MINOR|PATCH)\s+\d+' |
+    ForEach-Object { ($_.Line -replace '#define\s+HIP_VERSION_(MAJOR|MINOR|PATCH)\s+', '') -replace '\s+', '' }
+  "  INFO  HIP 版本宏（major/minor/patch）= " + ($ver -join ' / ') + "   架构=$env:PYTORCH_ROCM_ARCH"
+} elseif (-not $SkipSdk) {
+  # 上面已 FAIL 过一次，这里不再重复报错，避免同因双红
+}
 
 # perl：5.7 的 hipcc.bat 靠它跑 hipcc.pl，本机只有 Git 的 cygwin perl，路径语义不对
 $perl = (Get-Command perl -ErrorAction SilentlyContinue).Source
@@ -241,12 +264,18 @@ if ($cm) {
 }
 
 # --- 垫片必须能在没有 perl 的情况下跑起来
-$hipccOut = cmd /c "`"$CompatDir\bin\hipcc-compat.bat`" --version" 2>&1 | Out-String
-$clangLine = ($hipccOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-if ($hipccOut -match 'clang version') { Pass "hipcc 垫片可用：$clangLine" } else { Fail "hipcc 垫片跑不起来：$($hipccOut.Trim())" }
+# 这一步会真的调用 clang++，所以必须有 SDK；-SkipSdk 或无 SDK 时降级为 SKIP
+if (-not $sdkOk) {
+  Skip 'hipcc 垫片实跑（没有 SDK，无法调用 clang++）'
+  Skip 'hipconfig 垫片实跑（同上）'
+} else {
+  $hipccOut = cmd /c "`"$CompatDir\bin\hipcc-compat.bat`" --version" 2>&1 | Out-String
+  $clangLine = ($hipccOut -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+  if ($hipccOut -match 'clang version') { Pass "hipcc 垫片可用：$clangLine" } else { Fail "hipcc 垫片跑不起来：$($hipccOut.Trim())" }
 
-$hipcfg = cmd /c "`"$CompatDir\bin\hipconfig-compat.bat`" --platform" 2>&1 | Out-String
-if ($hipcfg.Trim() -eq 'amd') { Pass 'hipconfig 垫片可用：--platform = amd' } else { Fail "hipconfig 垫片异常：$($hipcfg.Trim())" }
+  $hipcfg = cmd /c "`"$CompatDir\bin\hipconfig-compat.bat`" --platform" 2>&1 | Out-String
+  if ($hipcfg.Trim() -eq 'amd') { Pass 'hipconfig 垫片可用：--platform = amd' } else { Fail "hipconfig 垫片异常：$($hipcfg.Trim())" }
+}
 
 # 批处理必须 CRLF，否则 cmd 解析会错行（踩过一次）
 foreach ($bat2 in @('bin\hipcc-compat.bat', 'bin\hipconfig-compat.bat')) {
@@ -262,7 +291,9 @@ $hipccBat = Join-Path $CompatDir 'bin\hipcc-compat.bat'
 if (Test-Path $hipccBat) {
   $pyExe = [regex]::Match((Get-Content $hipccBat -Raw), '[A-Za-z]:\\[^"\r\n]*python\.exe').Value
   if (-not $pyExe) { Fail 'hipcc-compat.bat 里没有 python 解释器路径' }
-  elseif (Test-Path $pyExe) { Pass "垫片用的 python 存在：$pyExe" } else { Fail "垫片里的 python 路径不存在：$pyExe" }
+  elseif (Test-Path $pyExe) { Pass "垫片用的 python 存在：$pyExe" }
+  elseif ($SkipSdk) { Skip "垫片里的 python 路径（$pyExe）在本机不存在 —— -SkipSdk 模式不判失败，换机器时需改 hipcc-compat.bat" }
+  else { Fail "垫片里的 python 路径不存在：$pyExe" }
 }
 
 # 层根目录不该有临时文件（t0.cpp 这类）——会被 -I 顺序带进 TU 列表之外，纯属噪声
@@ -336,11 +367,21 @@ if (-not $BuildDir) {
     $head = Get-Content $cmakeCachePath -TotalCount 1
     if ($head -and $head.Trim() -notmatch '^(#|[A-Za-z_].*:)') { Fail "CMakeCache.txt 内容不是 CMake 缓存（首行：$($head.Trim().Substring(0, [Math]::Min(60, $head.Trim().Length))))，需要重新 configure" }
   }
+  # 构建树里记的是 configure 当时的路径。层目录被改名（旧名留 junction）时，
+  # 两边字符串不同但指向同一物理目录 —— 这种情况要判 PASS，否则改名就必然误报。
+  $treeLeaf = if ($compatDirInCache) { Split-Path ($compatDirInCache -replace '/', '\') -Leaf } else { $compatLeaf }
   $compatInNinja = 0
-  if (Test-Path $ninja) { $compatInNinja = (Select-String -Path $ninja -Pattern $compatLeaf -SimpleMatch | Measure-Object).Count }
+  if (Test-Path $ninja) {
+    $probe = if ($compatDirInCache) { $compatDirInCache } else { $compatLeaf }
+    $compatInNinja = (Select-String -Path $ninja -Pattern $probe -SimpleMatch | Measure-Object).Count
+  }
+  $sameDir = (Get-RealDir $compatDirInCache) -eq (Get-RealDir $CompatDir)
+  $renameNote = if ($compatDirInCache -and ($treeLeaf -ne $compatLeaf)) { "（构建树记的是旧名 $treeLeaf，与当前层是同一目录）" } else { '' }
 
-  if ($compatDirInCache -and $compatInNinja -gt 0) {
-    Pass "兼容层已接入构建：ROCM_COMPAT_DIR=$compatDirInCache，build.ninja 里出现 $compatInNinja 次"
+  if ($compatDirInCache -and $compatInNinja -gt 0 -and $sameDir) {
+    Pass "兼容层已接入构建：ROCM_COMPAT_DIR=$compatDirInCache，build.ninja 里出现 $compatInNinja 次$renameNote"
+  } elseif ($compatDirInCache -and $compatInNinja -gt 0 -and -not $sameDir) {
+    Fail "构建树指向另一个层目录（'$compatDirInCache' ≠ '$CompatDir'）：要改路径就得重新 configure"
   } elseif (-not $compatDirInCache -and $compatInNinja -eq 0) {
     Warn '当前构建树没带兼容层（ROCM_COMPAT_DIR 为空）：要全量生效需重新 configure'
   } else {
@@ -349,10 +390,10 @@ if (-not $BuildDir) {
 
   # 桩是否真的编进了目标（CMake target_sources 的落点）
   $stubObjs = @(Get-ChildItem $BuildDir -Recurse -Filter '*.obj' -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -match [regex]::Escape("$compatLeaf\src\") })
+    Where-Object { $_.FullName -match [regex]::Escape("$treeLeaf\src\") })
   if ($stubObjs.Count -ge 5) { Pass "桩对象已生成 $($stubObjs.Count) 个（CMake target_sources 生效）" }
   elseif ($stubObjs.Count -gt 0) { Warn "只找到 $($stubObjs.Count) 个桩对象，预期 ≥5" }
-  else { Skip '桩对象（构建树里没有 rocm-compat\src\*.obj，可能是还没编）' }
+  else { Skip "桩对象（构建树里没有 $treeLeaf\src\*.obj，可能是还没编）" }
 
   # 手工注入应当为 0：桩必须走 CMake，不是塞 build.ninja
   if (Test-Path $ninja) {

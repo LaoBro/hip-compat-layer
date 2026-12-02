@@ -1,4 +1,8 @@
-# rocm-compat 使用说明书
+# hip-compat-layer 使用说明书
+
+> 目录名/仓库名统一为 `hip-compat-layer`；代码里的标识符仍是 `rocm-compat`（
+> `include/rocm-compat/`、`cmake/rocm-compat.cmake`、`rocm_compat_attach` 等）——
+> 那是被补丁引用且已进构建缓存的接口名，**不随仓库名变**。
 
 适用：**用旧版 HIP SDK（以 5.7 / Windows 为基准）编译"按新版 ROCm 写"的工程**。
 当前唯一完整验证对象是 PyTorch 2.10.0 on Windows 10 + gfx906（MI50 32G）。

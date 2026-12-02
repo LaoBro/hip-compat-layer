@@ -12,11 +12,12 @@
 # 本脚本只做一件事：脱离 CMake 单独把这些 TU 编一遍，用来区分
 #   「桩源码本身有问题」和「CMake 接线/编译选项有问题」。
 #
-# 用法：pwsh -File D:\TheRock-probe\rocm-compat\make-stubs.ps1
+# 用法：pwsh -File .\make-stubs.ps1            （层目录自动按本脚本位置）
+#       pwsh -File .\make-stubs.ps1 -BuildDir D:\somewhere\build
 
 param(
-  [string]$BuildDir     = 'D:\TheRock-probe\build210',
-  [string]$CompatDir    = 'D:\TheRock-probe\rocm-compat',
+  [string]$BuildDir     = $(if ($env:ROCM_COMPAT_BUILD) { $env:ROCM_COMPAT_BUILD } else { 'D:\TheRock-probe\build210' }),
+  [string]$CompatDir    = $PSScriptRoot,
   [string]$PythonInclude = 'C:\Users\Liu\AppData\Local\Programs\Python\Python311\include',
   [string]$RocmDir      = 'C:\rocm57',
   [string]$ClangCl      = 'C:\TheRock\experiments\torch212\toolchain\bin\clang-cl.exe',
