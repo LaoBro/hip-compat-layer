@@ -15,7 +15,7 @@ jobs:
     name: 层契约（verify.ps1）
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 自检（无 SDK 模式）
         shell: pwsh
@@ -25,7 +25,7 @@ jobs:
     name: 桩能否独立编译（MSVC）
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 用 cl 编自包含的桩
         shell: pwsh
