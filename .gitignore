@@ -1,0 +1,16 @@
+# 构建产物与临时文件
+build/
+*.log
+.preflight-cache.json
+rocm-compat-verify.json
+
+# SDK 原文件备份：由 patches/apply-sdk-patches.ps1 从本机 SDK 重新生成，不进版本库
+# （既避免仓库里出现 AMD 原文件的整份副本，也避免和生成物混淆）
+patches/backup/
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini

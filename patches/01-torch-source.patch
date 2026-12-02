@@ -1,0 +1,181 @@
+diff --git a/aten/src/ATen/CMakeLists.txt b/aten/src/ATen/CMakeLists.txt
+index a3e841c..3aa5c5c 100644
+--- a/aten/src/ATen/CMakeLists.txt
++++ b/aten/src/ATen/CMakeLists.txt
+@@ -554,11 +554,15 @@ if(USE_ROCM)
+     ${native_hip_linalg_cpp}
+     ${cuda_generated_sources}
+     ${ATen_HIP_SRCS}
+-    ${native_miopen_cpp}
+     ${native_cudnn_hip_cpp}
+-    ${miopen_cpp}
+     ${all_hip_cpp}
+   )
++  # MIOpen 在 HIP SDK for Windows 上不存在（AI Libraries 一直 Not Available），
++  # 但这里的源列表把 native/miopen 和 ATen/miopen 无条件加了进来，
++  # 关掉 USE_MIOPEN 也照样去编，然后死在 'miopen/miopen.h' file not found 上。
++  if(USE_MIOPEN)
++    list(APPEND all_hip_cpp ${native_miopen_cpp} ${miopen_cpp})
++  endif()
+ endif()
+ 
+ if(USE_XPU)
+diff --git a/caffe2/CMakeLists.txt b/caffe2/CMakeLists.txt
+index 6cbaecc..1810a49 100644
+--- a/caffe2/CMakeLists.txt
++++ b/caffe2/CMakeLists.txt
+@@ -942,6 +942,16 @@ if(USE_ROCM)
+   set(CUDA_LINK_LIBRARIES_KEYWORD PRIVATE)
+   list(APPEND Caffe2_HIP_SRCS ${GENERATED_CXX_TORCH_CUDA})
+   hip_add_library(torch_hip ${Caffe2_HIP_SRCS})
++  # ROCm 5.7 的 hipDataType 枚举有效范围只有 [0,31]，2.10 里 fp8/fp4 的占位值
++  # 28/29/33/500 越界（ATen/hip/tunable/GemmHipblaslt.h）。这些值本就只是
++  # "dummy value to satisfy linker"，故把越界枚举转换从错误降级为警告。
++  target_compile_options(torch_hip PRIVATE -Wno-enum-constexpr-conversion)
++  # ROCm 低版本兼容层（可按需关闭：configure 时不传 ROCM_COMPAT_DIR 即可）
++  # 头路径 + /FI umbrella.h + 链接期桩都由兼容层自己挂，不在 PyTorch 里散落细节
++  if(ROCM_COMPAT_DIR)
++    include(${ROCM_COMPAT_DIR}/cmake/rocm-compat.cmake)
++    rocm_compat_attach(torch_hip)
++  endif()
+   if(USE_FLASH_ATTENTION)
+     target_link_libraries(torch_hip PRIVATE __caffe2_aotriton)
+   endif()
+@@ -1558,6 +1568,11 @@ endif()
+ target_include_directories(torch_cpu INTERFACE $<INSTALL_INTERFACE:include>)
+ target_include_directories(torch_cpu PRIVATE ${Caffe2_CPU_INCLUDE})
+ target_include_directories(torch_cpu SYSTEM PRIVATE "${Caffe2_DEPENDENCY_INCLUDE}")
++if(USE_ROCM)
++  # nativert 的 AOTInductor delegate 在 USE_ROCM 下会经 hipify 拉到
++  # c10/hip/HIPStream.h -> <hip/hip_runtime_api.h>，host TU 也需要 ROCm 头路径。
++  target_include_directories(torch_cpu PRIVATE ${ROCM_INCLUDE_DIRS})
++endif()
+ 
+ target_compile_definitions(torch_cpu PRIVATE CAFFE2_BUILD_MAIN_LIB)
+ if(USE_CUDA)
+diff --git a/cmake/Dependencies.cmake b/cmake/Dependencies.cmake
+index 903c212..f049a24 100644
+--- a/cmake/Dependencies.cmake
++++ b/cmake/Dependencies.cmake
+@@ -1019,7 +1019,9 @@ if(USE_ROCM)
+     list(APPEND HIP_CXX_FLAGS -DTORCH_HIP_VERSION=${TORCH_HIP_VERSION})
+     list(APPEND HIP_CXX_FLAGS -Wno-shift-count-negative)
+     list(APPEND HIP_CXX_FLAGS -Wno-shift-count-overflow)
+-    list(APPEND HIP_CXX_FLAGS -DCAFFE2_USE_MIOPEN)
++    if(miopen_FOUND)
++      list(APPEND HIP_CXX_FLAGS -DCAFFE2_USE_MIOPEN)
++    endif()
+     list(APPEND HIP_CXX_FLAGS -DTHRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_HIP)
+     list(APPEND HIP_CXX_FLAGS -std=c++17)
+     list(APPEND HIP_CXX_FLAGS -DHIPBLAS_V2)
+@@ -1033,7 +1035,10 @@ if(USE_ROCM)
+     if(USE_ROCM_CK_GEMM)
+       list(APPEND HIP_CXX_FLAGS -DUSE_ROCM_CK_GEMM)
+     endif()
+-    list(APPEND HIP_HIPCC_FLAGS --offload-compress)
++    # --offload-compress 是 ROCm 6.x 的 hipcc 参数，5.7 的 clang 直接报 unknown argument。
++    if(HIP_VERSION_MAJOR GREATER_EQUAL 6)
++      list(APPEND HIP_HIPCC_FLAGS --offload-compress)
++    endif()
+     if(WIN32)
+       add_definitions(-DROCM_ON_WINDOWS)
+       list(APPEND HIP_CXX_FLAGS -fms-extensions)
+@@ -1078,11 +1083,11 @@ if(USE_ROCM)
+     hip_include_directories(${Caffe2_HIP_INCLUDE})
+ 
+     set(Caffe2_PUBLIC_HIP_DEPENDENCY_LIBS
+-      hip::amdhip64 MIOpen hiprtc::hiprtc) # libroctx will be linked in with MIOpen
++      hip::amdhip64 hiprtc::hiprtc) # probe: MIOpen 不在列表里
+ 
+     # Math libraries
+     list(APPEND Caffe2_PUBLIC_HIP_DEPENDENCY_LIBS
+-      roc::hipblas roc::rocblas hip::hipfft hip::hiprand roc::hipsparse roc::hipsolver roc::hipblaslt roc::rocsolver)
++      roc::hipblas roc::rocblas hip::hipfft hip::hiprand roc::hipsparse roc::hipsolver roc::rocsolver)
+     # hipsparselt is an optional component that will eventually be enabled by default.
+     if(hipsparselt_FOUND)
+       list(APPEND Caffe2_PUBLIC_HIP_DEPENDENCY_LIBS
+diff --git a/cmake/public/LoadHIP.cmake b/cmake/public/LoadHIP.cmake
+index 7ecaff5..f72d1aa 100644
+--- a/cmake/public/LoadHIP.cmake
++++ b/cmake/public/LoadHIP.cmake
+@@ -90,7 +90,11 @@ if(HIP_FOUND)
+     if(NOT DASH_POS EQUAL -1)
+       string(SUBSTRING "${HIP_VERSION}" 0 ${DASH_POS} HIP_VERSION_CLEAN)
+       set(HIP_VERSION "${HIP_VERSION_CLEAN}")
+-  endif()
++    else()
++      # 5.7 这类版本号不带 "-<commit>" 后缀，此时 HIP_VERSION_CLEAN 从未被赋值，
++      # 会导致 generate_torch_version.py 收到空的 --hip-version，最终 torch.version.hip 为 None
++      set(HIP_VERSION_CLEAN "${HIP_VERSION}")
++    endif()
+   message("HIP version: ${HIP_VERSION}")
+ endif()
+ 
+@@ -149,8 +153,11 @@ endif()
+   string(STRIP ${TEMP2} ROCM_VERSION_DEV_PATCH)
+ 
+   # Create ROCM_VERSION_DEV_INT which is later used as a preprocessor macros
++  # 注意：这里不能把 patch 段算进去。hip_version.h 的 HIP_VERSION_PATCH 是构建号
++  # （本机 5.7 的值为 32000），按 10000/100/1 加权会算出 8.2.7 这种假版本，把
++  # 所有 "#if ROCM_VERSION >= 60xxx" 的新版本分支全部打开。
+   set(ROCM_VERSION_DEV "${ROCM_VERSION_DEV_MAJOR}.${ROCM_VERSION_DEV_MINOR}.${ROCM_VERSION_DEV_PATCH}")
+-  math(EXPR ROCM_VERSION_DEV_INT "(${ROCM_VERSION_DEV_MAJOR}*10000) + (${ROCM_VERSION_DEV_MINOR}*100) + ${ROCM_VERSION_DEV_PATCH}")
++  math(EXPR ROCM_VERSION_DEV_INT "(${ROCM_VERSION_DEV_MAJOR}*10000) + (${ROCM_VERSION_DEV_MINOR}*100)")
+ 
+   message("\n***** ROCm version from ${ROCM_HEADER_NAME} ****\n")
+   message("ROCM_VERSION_DEV: ${ROCM_VERSION_DEV}")
+@@ -167,12 +174,14 @@ endif()
+   # Find ROCM components using Config mode
+   # These components will be searced for recursively in ${ROCM_PATH}
+   message("\n***** Library versions from cmake find_package *****\n")
+-  find_package_and_print_version(amd_comgr REQUIRED)
++  # probe: Windows HIP SDK 5.7 只有 amd_comgr.lib，没有 cmake config
++  find_package(amd_comgr CONFIG QUIET)
+   find_package_and_print_version(rocrand REQUIRED)
+   find_package_and_print_version(hiprand REQUIRED)
+   find_package_and_print_version(rocblas REQUIRED)
+   find_package_and_print_version(hipblas REQUIRED)
+-  find_package_and_print_version(miopen REQUIRED)
++  # probe: Windows HIP SDK 不提供 MIOpen
++  find_package(miopen QUIET)
+   find_package_and_print_version(hipfft REQUIRED)
+   find_package_and_print_version(hipsparse REQUIRED)
+   find_package_and_print_version(rocprim REQUIRED)
+@@ -189,7 +198,8 @@ endif()
+   else()
+     find_package_and_print_version(hiprtc REQUIRED)
+   endif()
+-  find_package_and_print_version(hipblaslt REQUIRED)
++  # probe: Windows 无 hipblaslt
++  find_package(hipblaslt QUIET)
+ 
+   if(UNIX)
+     find_package_and_print_version(rccl)
+@@ -207,7 +217,7 @@ endif()
+ 
+     set(PROJECT_RANDOM_BINARY_DIR "${PROJECT_BINARY_DIR}")
+ 
+-    if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "5.7.0")
++    if(hipblaslt_FOUND AND ROCM_VERSION_DEV VERSION_GREATER_EQUAL "5.7.0")
+       # check whether hipblaslt provides HIPBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
+       set(file "${PROJECT_BINARY_DIR}/hipblaslt_test_outer_vec.cc")
+       file(WRITE ${file} ""
+diff --git a/torch/CMakeLists.txt b/torch/CMakeLists.txt
+index 3a3ca0f..f9184a5 100644
+--- a/torch/CMakeLists.txt
++++ b/torch/CMakeLists.txt
+@@ -318,6 +318,14 @@ endif()
+ 
+ add_library(torch_python SHARED ${TORCH_PYTHON_SRCS})
+ torch_compile_options(torch_python)  # see cmake/public/utils.cmake
++# torch_python 里有一部分 .cpp（csrc/cuda/*、Module.cpp 等）会经 ATen/hip/HIPContextLight.h
++# 间接包含 <hipblaslt/hipblaslt.h>，但它的 include 列表里根本没有 ROCm 头目录。
++# 5.7 不带 hipblaslt，所以把兼容层的桩头文件挂上来（与 torch_hip 的接法一致）。
++if(USE_ROCM AND ROCM_COMPAT_DIR)
++  # 头路径 + /FI umbrella.h + 链接期桩（ocml 主机垫片、PyInit__C）全在兼容层里
++  include(${ROCM_COMPAT_DIR}/cmake/rocm-compat.cmake)
++  rocm_compat_attach(torch_python)
++endif()
+ if(APPLE)
+   target_compile_options(torch_python PRIVATE
+       $<$<COMPILE_LANGUAGE:CXX>: -fvisibility=default>)

@@ -1,0 +1,124 @@
+﻿<#
+.SYNOPSIS
+  把 PyTorch 2.10.0（gfx906 / Windows / HIP SDK 5.7）的源码侧改动打回一棵新树。
+
+.DESCRIPTION
+  分两段：
+    01-torch-source.patch  —— 受 git 跟踪的 CMake 语义改动，git apply 即可（幂等）
+    overrides\             —— hipify 生成树里的手改文件，整文件覆盖（幂等，带 sha256 清单）
+
+  前置条件：源码树是 v2.10.0(449b176)，并且已经跑过 hipify（overrides 才有着落点）。
+
+.EXAMPLE
+  .\apply-torch210-patches.ps1
+.EXAMPLE
+  .\apply-torch210-patches.ps1 -Verify
+.EXAMPLE
+  .\apply-torch210-patches.ps1 -TorchRoot D:\somewhere\torch210
+#>
+[CmdletBinding()]
+param(
+    [string]$TorchRoot = 'D:\TheRock-probe\torch210',
+    [switch]$Verify
+)
+
+$ErrorActionPreference = 'Stop'
+$here  = $PSScriptRoot
+$patch = Join-Path $here '01-torch-source.patch'
+$ovr   = Join-Path $here 'overrides'
+
+if (-not (Test-Path -LiteralPath $TorchRoot)) { throw "源码树不存在: $TorchRoot" }
+if (-not (Test-Path -LiteralPath $patch))     { throw "找不到补丁: $patch" }
+
+function Fail($msg) { Write-Host "[FAIL] $msg" -ForegroundColor Red; exit 1 }
+
+# 调 git 并只取退出码：git 把诊断写进 stderr，PS 5.1 会把它变成 ErrorRecord，
+# 在 EAP=Stop 下直接抛异常，所以这里临时降级并把输出吞掉。
+function Invoke-Git {
+    param([string[]]$GitArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $null = & git @GitArgs 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    return $code
+}
+
+$head = (& git -C $TorchRoot rev-parse --short HEAD 2>$null)
+$expect = '449b176'
+Write-Host ("源码树 HEAD: {0}（期望 {1}）" -f $head, $expect)
+if ($head -ne $expect) {
+    Write-Host "[warn] HEAD 与预期的 v2.10.0 不一致，补丁可能打不上" -ForegroundColor Yellow
+}
+
+# ---------- 1. CMake 语义改动 ----------
+$canApply       = (Invoke-Git @('-C', $TorchRoot, 'apply', '--check', $patch)) -eq 0
+$alreadyApplied = (Invoke-Git @('-C', $TorchRoot, 'apply', '--check', '-R', $patch)) -eq 0
+
+if ($canApply) {
+    if ($Verify) {
+        Write-Host "[verify] 01-torch-source.patch 可以打（尚未应用）" -ForegroundColor Yellow
+    } else {
+        if ((Invoke-Git @('-C', $TorchRoot, 'apply', $patch)) -ne 0) { Fail "01-torch-source.patch 应用失败" }
+        Write-Host "[ok] 01-torch-source.patch 已应用" -ForegroundColor Green
+    }
+} elseif ($alreadyApplied) {
+    Write-Host "[ok] 01-torch-source.patch 已是应用状态，跳过" -ForegroundColor Green
+} else {
+    Fail "01-torch-source.patch 既打不上、也不符合当前内容：源码树不是 v2.10.0 + 本补丁的状态，请手工核对"
+}
+
+# ---------- 2. hipify 生成树里的手改文件 ----------
+$manifestPath = Join-Path $ovr 'MANIFEST.sha256'
+if (-not (Test-Path -LiteralPath $manifestPath)) { Fail "缺少 overrides\MANIFEST.sha256" }
+
+$same = 0; $differ = 0; $missing = 0
+$differList = @()
+
+foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
+    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+    $parts = $line -split '\s+', 2
+    $sha   = $parts[0]
+    $rel   = $parts[1].Trim()
+    $srcF = Join-Path $ovr ([IO.Path]::Combine($rel.Split('/')))
+    $dstF = Join-Path $TorchRoot ([IO.Path]::Combine($rel.Split('/')))
+
+    if (-not (Test-Path -LiteralPath $dstF)) {
+        Write-Host ("  [missing] {0}（hipify 没生成这个文件？）" -f $rel) -ForegroundColor Yellow
+        $missing++; continue
+    }
+    $cur = (Get-FileHash -LiteralPath $dstF -Algorithm SHA256).Hash.ToLower()
+    if ($cur -eq $sha) { $same++; continue }
+
+    $differ++
+    $differList += $rel
+    if ($Verify) {
+        Write-Host ("  [differs] {0}" -f $rel) -ForegroundColor Yellow
+        continue
+    }
+    Copy-Item -LiteralPath $srcF -Destination $dstF -Force
+    $now = (Get-FileHash -LiteralPath $dstF -Algorithm SHA256).Hash.ToLower()
+    if ($now -ne $sha) { Fail "覆盖后哈希不符: $rel" }
+    Write-Host ("  [ok] 覆盖 {0}" -f $rel) -ForegroundColor Green
+}
+
+Write-Host ("`n覆盖清单：一致 {0} / 已覆盖或待覆盖 {1} / 目标缺失 {2}（共 {3}）" -f $same, $differ, $missing, ($same + $differ + $missing))
+
+if ($Verify) {
+    if ($differ -gt 0) {
+        Write-Host "`n[verify] 以下文件与 overrides 不一致，实际应用时会整文件覆盖：" -ForegroundColor Yellow
+        $differList | ForEach-Object { "  - $_" }
+        Write-Host "  想看具体差异: git -C <树> diff --no-index -- <overrides里的文件> <树里的文件>"
+    } else {
+        Write-Host "`n[verify] 全部一致，无需任何改动" -ForegroundColor Green
+    }
+    exit 0
+}
+
+if ($missing -gt 0) {
+    Write-Host "`n[warn] 有 {0} 个目标文件缺失：请先跑完 hipify 再执行本脚本" -ForegroundColor Yellow
+    exit 2
+}
+
+Write-Host "`n下一步：D:\TheRock-probe\configure.cmd  然后  build-run.cmd" -ForegroundColor Cyan
+exit 0
