@@ -9,9 +9,12 @@
                        基线见 baseline.txt；改了分支就重跑 sync-from-fork.ps1。
     overrides\      —— hipify 生成树（hip\）里的文件，整文件覆盖（幂等，带 sha256 清单）。
                        这些路径在 ROCm/pytorch 里根本不存在，只能覆盖，不放进 git。
+                       2026-12-04 起这份清单已清空并删除目录：能进兼容层的进层
+                       （HIPBlas 靠 umbrella.h 预包含 hip_complex.h，HIPMallocAsync
+                       靠 c10_hip 接入层），必须改源码的进 series，.hip 一律由 hipify
+                       从 cuda\ 现生成。脚本保留这段是为了将来真需要时能立刻用。
 
-  前置条件：源码树是 ROCm/pytorch release/2.10（基线 7abad84），并且已经跑过 hipify
-  （overrides 才有着落点）。
+  前置条件：源码树是 ROCm/pytorch release/2.10（基线 7abad84）。
 
 .EXAMPLE
   .\apply-torch210-patches.ps1
@@ -79,9 +82,13 @@ foreach ($p in $patches) {
     }
 }
 
-# ---------- 2. hipify 生成树里的手改文件 ----------
+# ---------- 2. hipify 生成树里的手改文件（当前为空） ----------
 $manifestPath = Join-Path $ovr 'MANIFEST.sha256'
-if (-not (Test-Path -LiteralPath $manifestPath)) { Fail "缺少 overrides\MANIFEST.sha256" }
+if (-not (Test-Path -LiteralPath $manifestPath)) {
+    Write-Host "`n[ok] 没有 overrides：源码侧改动全在 series 里，.hip 由 hipify 现生成" -ForegroundColor Green
+    Write-Host "下一步：跑 hipify（或直接用树里已生成的 .hip），然后 D:\TheRock-probe\build-amd-loop.cmd" -ForegroundColor Cyan
+    exit 0
+}
 
 $same = 0; $differ = 0; $missing = 0
 $differList = @()

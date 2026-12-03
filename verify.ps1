@@ -179,7 +179,7 @@ $mustFiles = @(
   'patches\apply-torch210-patches.ps1'
   'patches\baseline.txt'
   'patches\sync-from-fork.ps1'
-  'patches\overrides\MANIFEST.sha256'
+  'patches\hipify-one.ps1'
   # 层自带工具（分发时随层走，自检也要覆盖自己）
   'verify.ps1'
   'repair-hipcc.ps1'
@@ -337,7 +337,7 @@ elseif (Test-Path $SrcDir) {
   elseif ($notApplied.Count -gt 0) { Fail ("补丁还没打：{0}（先跑 patches\apply-torch210-patches.ps1）" -f ($notApplied -join ', ')) }
   else { Pass ("源码补丁 {0} 个全部已应用（基线见 patches\baseline.txt）" -f $series.Count) }
 
-  # overrides：清单里的文件必须在位且哈希等于清单
+  # overrides：清单里的文件必须在位且哈希等于清单（清单已清空，只剩兜底）
   $manPath = Join-Path $CompatDir 'patches\overrides\MANIFEST.sha256'
   if ((Test-Path $manPath) -and $hipCount -gt 100) {
     $bad = @(); $absent = @(); $ok = 0
@@ -356,7 +356,8 @@ elseif (Test-Path $SrcDir) {
       $bad | Select-Object -First 5 | ForEach-Object { "        - 内容不同：$_" }
       $absent | Select-Object -First 5 | ForEach-Object { "        - 缺失：$_" }
     } else { Pass ("overrides {0} 个文件全部落位且哈希一致" -f $list.Count) }
-  } else { Skip 'overrides 校验（没有清单或源码树还没 hipify）' }
+  } elseif (-not (Test-Path $manPath)) { Pass '没有 overrides（改动全在 series + 兼容层里，.hip 由 hipify 现生成）' }
+  else { Skip 'overrides 校验（源码树还没 hipify）' }
 } else { Fail "源码树不存在：$SrcDir" }
 
 # ---------------------------------------------------------------- 4. 构建树一致性

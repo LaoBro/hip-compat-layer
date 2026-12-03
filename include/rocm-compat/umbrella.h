@@ -34,6 +34,15 @@
 
 #if defined(__cplusplus) && (HIP_VERSION_MAJOR < 6)
 
+// hipblasComplex 的底层类型：5.7 默认给 hipblas 自己的 struct
+// （hipblas/hipblas.h:223），和 hipComplex（= hipFloatComplex = HIP_vector_type<float,2>）
+// 不是同一个类型。于是 hipify 产物里 `reinterpret_cast<const hipComplex*>(...)` 传不进
+// hipblasXgemm 这类原型，报 "no matching function"。5.7 的 hipblas.h 自带开关
+// ROCM_MATHLIBS_API_USE_HIP_COMPLEX（第 208 行），打开后别名就是 hipComplex；6.x 起默认如此。
+#if !defined(ROCM_MATHLIBS_API_USE_HIP_COMPLEX)
+#  define ROCM_MATHLIBS_API_USE_HIP_COMPLEX 1
+#endif
+
 #include <rocm-compat/r507/dt.h>
 #include <rocm-compat/r507/bf16.h>
 #include <rocm-compat/r507/blas-ex.h>

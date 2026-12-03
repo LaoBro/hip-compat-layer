@@ -19,21 +19,19 @@ MIT 要求保留原始版权与许可声明——上述文件的文件头均已�
 
 ## 2. PyTorch 派生文件（BSD-3-Clause）
 
-`patches/overrides/` 里 4 个文件是 `pytorch/pytorch` v2.10.0 经 `hipify` 生成后的**修改版本**
-（含少量本项目的适配改动）：
+`patches/` 里不再有整文件覆盖的 hipify 产物（`overrides/` 已于 2026-12-04 清空并删除）。
+原先那 4 份（`aten/src/ATen/hip/HIPBlas.cpp`、`aten/src/ATen/hip/detail/HIPHooks.cpp`、
+`aten/src/ATen/native/hip/KernelUtils.cuh`、`c10/hip/HIPMallocAsyncAllocator.cpp`）的处理是：
+能由兼容层头补的进层，改函数体的退回到 `cuda/` 源文件补丁，`.hip` 一律由 hipify 现生成。
 
-- `aten/src/ATen/hip/HIPBlas.cpp`
-- `aten/src/ATen/hip/detail/HIPHooks.cpp`
-- `aten/src/ATen/native/hip/KernelUtils.cuh`
-- `c10/hip/HIPMallocAsyncAllocator.cpp`
-
-（原先还有 `HIPSparseBlas.cpp`、`HIPEvent.h`、`HIPDataType.h`、`torch/csrc/cuda/Module.cpp`、
+（更早还有 `HIPSparseBlas.cpp`、`HIPEvent.h`、`HIPDataType.h`、`torch/csrc/cuda/Module.cpp`、
 `torch/headeronly/macros/Macros.h` 五份，经比对确认与 `hipify` 产物逐字节一致、不含本项目改动，
 已删除；它们的派生属性同属 PyTorch 的 BSD-3-Clause。）
 
 上游许可：BSD-3-Clause，Copyright (c) 2016-present, Facebook, Inc. 及其贡献者。
-`patches/series/` 下的补丁（`cmake/*`、`caffe2/CMakeLists.txt`、`torch/CMakeLists.txt`、
-`aten/src/ATen/CMakeLists.txt`、`aten/src/ATen/native/cuda/TensorTopK.cu`）同样是针对
+`patches/series/` 下的补丁（`cmake/*`、`caffe2/CMakeLists.txt`、`c10/CMakeLists.txt`、
+`torch/CMakeLists.txt`、`aten/src/ATen/CMakeLists.txt`、`aten/src/ATen/native/cuda/TensorTopK.cu`、
+`aten/src/ATen/native/cuda/KernelUtils.cuh`、`aten/src/ATen/cuda/detail/CUDAHooks.cpp`）同样是针对
 PyTorch 源码的修改，适用同一许可。
 
 即：**把这些补丁用于 PyTorch 时，PyTorch 自身的 BSD-3-Clause 条款继续适用**；

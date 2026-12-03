@@ -1,0 +1,44 @@
+From 2b9a36d6e1c1028f692a26564f3f3f12bac66bf4 Mon Sep 17 00:00:00 2001
+From: LaoBro <40093325+LaoBro@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:59:23 +0800
+Subject: [PATCH 4/5] KernelUtils: build __half2 with its two-argument
+ constructor
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+HIP 5.7 的 __half2 是 union{unsigned short x, y}，把 __half 赋给 x/y 编不过；
+fastSpecializedAtomicAdd 的两个分支改用 __half2(a, b)，CUDA 与 HIP 都支持，
+语义不变。
+---
+ aten/src/ATen/native/cuda/KernelUtils.cuh | 10 ++++------
+ 1 file changed, 4 insertions(+), 6 deletions(-)
+
+diff --git a/aten/src/ATen/native/cuda/KernelUtils.cuh b/aten/src/ATen/native/cuda/KernelUtils.cuh
+index 6620d05..793d762 100644
+--- a/aten/src/ATen/native/cuda/KernelUtils.cuh
++++ b/aten/src/ATen/native/cuda/KernelUtils.cuh
+@@ -124,16 +124,14 @@ __device__ __forceinline__ void fastSpecializedAtomicAdd(
+   __half* target_addr = reinterpret_cast<__half*>(tensor + index);
+   bool low_byte = (reinterpret_cast<std::uintptr_t>(target_addr) % sizeof(__half2) == 0);
+ 
++  // HIP 5.7 的 __half2 是 union{unsigned short x, y}，x/y 无法直接赋 __half；
++  // 双参构造 CUDA 和 HIP 都支持，故用构造而不是逐字段赋值。
+   if (low_byte && index < (numel - 1)) {
+-    __half2 value2;
+-    value2.x = static_cast<__half>(value);
+-    value2.y = __int2half_rz(0);
++    __half2 value2(static_cast<__half>(value), __int2half_rz(0));
+     ATOMICADD(reinterpret_cast<__half2*>(target_addr), value2);
+ 
+   } else if (!low_byte && index > 0) {
+-    __half2 value2;
+-    value2.x = __int2half_rz(0);
+-    value2.y = static_cast<__half>(value);
++    __half2 value2(__int2half_rz(0), static_cast<__half>(value));
+     ATOMICADD(reinterpret_cast<__half2*>(target_addr - 1), value2);
+ 
+   } else {
+-- 
+2.56.1.windows.1
+

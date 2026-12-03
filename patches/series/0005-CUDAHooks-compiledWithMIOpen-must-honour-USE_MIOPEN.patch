@@ -1,0 +1,39 @@
+From 68229e925e0a4c83b992e06bf9c33f0a37d2f66d Mon Sep 17 00:00:00 2001
+From: LaoBro <40093325+LaoBro@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:59:23 +0800
+Subject: [PATCH 5/5] CUDAHooks: compiledWithMIOpen() must honour USE_MIOPEN
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+上游直接 return AT_ROCM_ENABLED()，忽略编译开关，于是 USE_MIOPEN=OFF 的 ROCm
+构建也会被 Conv/BN 的后端选择当成有 MIOpen，路由到并不存在的 at::miopen_*；
+HIP SDK for Windows 上这条路径必然失败。与 CuDNN 的 AT_CUDNN_ENABLED() 对齐，
+按编译开关回答。
+---
+ aten/src/ATen/cuda/detail/CUDAHooks.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/aten/src/ATen/cuda/detail/CUDAHooks.cpp b/aten/src/ATen/cuda/detail/CUDAHooks.cpp
+index 39abfe7..d6ceae6 100644
+--- a/aten/src/ATen/cuda/detail/CUDAHooks.cpp
++++ b/aten/src/ATen/cuda/detail/CUDAHooks.cpp
+@@ -276,7 +276,15 @@ bool CUDAHooks::compiledWithCuDNN() const {
+ }
+ 
+ bool CUDAHooks::compiledWithMIOpen() const {
++  // 上游写死 return AT_ROCM_ENABLED()，忽略了 USE_MIOPEN 编译开关：任何 ROCm
++  // 构建（哪怕 USE_MIOPEN=OFF）都会被 Conv/BN 的后端选择当成"有 MIOpen"，
++  // 从而路由到 at::miopen_convolution / at::miopen_batch_norm。与 CuDNN 的
++  // AT_CUDNN_ENABLED() 对齐，这里也按编译开关回答。
++#ifdef USE_MIOPEN
+   return AT_ROCM_ENABLED();
++#else
++  return false;
++#endif
+ }
+ 
+ bool CUDAHooks::supportsDilatedConvolutionWithCuDNN() const {
+-- 
+2.56.1.windows.1
+

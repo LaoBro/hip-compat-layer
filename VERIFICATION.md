@@ -151,6 +151,39 @@ ROCm 分支从来没漏改，`release/2.10` 与 `main` 都不需要修；之前�
 结论：真正需要手改的只有 4 个文件、合计 71 行，其余是当年把 hipify 产出抄了一份进仓库。
 删掉这 5 个之后，两棵树的文件内容不变（所以不需要重编），`apply -Verify` 与 `verify.ps1 -Fast` 均通过。
 
+### 第三刀：overrides 清零，2 个进层、2 个进 series（2026-12-04）
+
+目标是"能进兼容层的就不进 fork"。逐项判断后：
+
+| 原 override | 处置 | 依据 |
+| --- | --- | --- |
+| `aten/src/ATen/hip/HIPBlas.cpp`（56 处 `hipComplex`→`hipblasComplex`） | **进层**：`umbrella.h` 定义 `ROCM_MATHLIBS_API_USE_HIP_COMPLEX` | 5.7 的 `hipblas.h:208` 自带这个开关，打开后 `hipblasComplex` 就是 `hipComplex` |
+| `c10/hip/HIPMallocAsyncAllocator.cpp`（2 处补 `, 0`） | **进层**：`c10/CMakeLists.txt` 给 `c10_hip` 加 `rocm_compat_attach()` | 层里 `r507/stream.h` 早有两参重载，只是这个目标没挂层 |
+| `aten/src/ATen/native/hip/KernelUtils.cuh`（2 处 `__half2`） | `series/0004` | 函数体语义，层补不出来；`__half2(a,b)` 在 CUDA 上也成立 |
+| `aten/src/ATen/hip/detail/HIPHooks.cpp`（8 行） | `series/0005` | 函数体语义，且与 HIP 版本无关（Linux `USE_MIOPEN=OFF` 同样中招） |
+
+**一个被证伪的猜想**：最初只往 `umbrella.h` 里加 `#include <hip/hip_complex.h>`，让 `hipComplex` 可见——
+但 5.7 里 `hipComplex`（= `hipFloatComplex` = `HIP_vector_type<float,2>`）与默认的 `hipblasComplex`
+（`hipblas.h:223` 的 struct）**是不同类型**，实测仍报
+`no matching function for call to 'hipblasZgemmStridedBatched'`（`const hipComplex*` 无法转成 `const hipblasComplex*`）。
+真正的开关是 `ROCM_MATHLIBS_API_USE_HIP_COMPLEX`，它让 `hipblasComplex` 直接 typedef 成 `hipFloatComplex`。
+
+实测（`build210-amd`，`-j 8`）：
+
+| 项 | 结果 |
+| --- | --- |
+| 全量重建（`umbrella.h` 变更 ⇒ 所有 HIP 目标重编） | **964 条边 / 约 41 min / `NINJA_EXIT=0` / 0 个 FAILED** |
+| `topk` 5 组 | ✅ `value_err=0.000e+00`、`index_set_equal=True`、`TOPK_CHECK_OK`；之后 `ALIVE 0.0` |
+| `matrix210.py` | ✅ `MATRIX_OK`（仅 triton / profiler 两项预期 FAIL）；conv2d/3d、BN、group_norm 全 OK |
+| `verify2.py` | ✅ matmul 4.109e-05（rel 3.704e-07）、conv 5.971e-06（rel 2.557e-07）—— 与历次**逐位相同** |
+| `apply-torch210-patches.ps1 -Verify` | ✅ 5 个补丁全部"已是应用状态"；`[ok] 没有 overrides` |
+| `sync-from-fork.ps1 -Check` | ✅ `series 与分支一致` |
+| `verify.ps1 -Fast` | ✅ 全 PASS（含"5 个补丁全部已应用"、"没有 overrides"） |
+
+一处过程教训：中途用两条并发探针（各编一个 `HIPBlas.cpp`）+ 16 路并行构建同时跑，出现过 42 个
+"Error generating *.obj"（dep 步骤失败、无编译错误信息）。单独重跑同样命令即成功，降到 `-j 8`
+后整轮零失败——**别在构建机上并发跑探针**，否则失败无法归因。
+
 
 
 
@@ -165,7 +198,7 @@ ROCm 分支从来没漏改，`release/2.10` 与 `main` 都不需要修；之前�
 
 | 现象 | 根因 | 处理 |
 | --- | --- | --- |
-| `cmtdStore<T,false>` 无匹配（19 处） | fork 改为 `template <typename T, bool wait_for_commit = true>` | override 换成两参版（第二参带默认值，上游仍可编） |
+| `cmtdStore<T,false>` 无匹配（19 处） | fork 改为 `template <typename T, bool wait_for_commit = true>` | 改动在 fork 源文件里，hipify 产物自带（第二参带默认值，上游仍可编），无需 override |
 | `non-scalar arg to printf` | fork 的 `Macros.h` 裸传 `blockIdx.x`，HIP 坐标是位域 | 不需要处理：hipify 生成 `hip/` 版本时自己会补 `static_cast<unsigned int>`（原 override 已删，与产物逐字节一致） |
 | `regsPerMultiprocessor` 未 guard | fork 未跟随 5.7 的 prop 结构 | `Module.cpp` 的 hipify 产物里已按 `ROCM_COMPAT_HAS_PROP_*` 门控（原 override 已删，与产物逐字节一致） |
 | `maxBlocksPerMultiProcessor` 不存在 | HIP 5.7 的 prop 结构里没这个字段，fork 的 `get_items_per_thread` 直接用了它 | `cuda/TensorTopK.cu` 里加 `ROCM_COMPAT_HAS_PROP_REGS` 折算（进 `patches/series`），`hip/TensorTopK.hip` 由 hipify 生成 |

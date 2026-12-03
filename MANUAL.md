@@ -194,41 +194,42 @@ cd <层>\patches
 
 | 形式 | 内容 | 为什么这样 |
 | --- | --- | --- |
-| `series/*.patch` | 打在**真源文件**上：5 个 CMake 文件 + `aten/src/ATen/native/cuda/TensorTopK.cu` | 有 base、有 diff、有 blame；`git apply --check -R` 可反证与工作树逐字节吻合 |
-| `overrides/`（4 文件 + `MANIFEST.sha256`） | hipify 生成、在 `ROCm/pytorch` 里**根本不存在**的文件 | 没有可打补丁的源文件，只能整文件覆盖；改动前先确认它的 `cuda/` 源头是谁 |
+| `series/*.patch` | 打在**真源文件**上：5 个 CMake 文件 + `cuda/TensorTopK.cu` + `c10/CMakeLists.txt` + `cuda/KernelUtils.cuh` + `cuda/detail/CUDAHooks.cpp` | 有 base、有 diff、有 blame；`git apply --check -R` 可反证与工作树逐字节吻合 |
 
-判定"已应用"用的是 **overrides 源文件自身的哈希**，`MANIFEST.sha256` 只作记录。改了 override 忘更新清单时，脚本会告警但仍按源文件覆盖（旧版本比 MANIFEST 哈希，会误判"已应用"而静默跳过）。
+**`overrides/` 已经没有了。** 早期那份清单最多到 10 个整文件覆盖，2026-12-04 清零：
 
-脚本**只铺内容真的不一样的文件**，一致的一律不碰，所以改一个 override 不会连带重编全部 10 个。代价取决于改的是谁（本机实测，`build210` 上的边数）：
+| 原 override | 手改量 | 现在在哪 |
+| --- | --- | --- |
+| `aten/src/ATen/hip/HIPBlas.cpp` | 56 处类型名 | 层：`umbrella.h` 预包含 `<hip/hip_complex.h>`，源码零改动 |
+| `c10/hip/HIPMallocAsyncAllocator.cpp` | 2 处补 `, 0` | 层：`c10_hip` 也接上兼容层，`r507/stream.h` 的两参重载生效 |
+| `aten/src/ATen/native/hip/KernelUtils.cuh` | 2 处 `__half2` | `series/0004`（改 `cuda/` 源，函数体语义层补不出来） |
+| `aten/src/ATen/hip/detail/HIPHooks.cpp` | 8 行 | `series/0005`（同上，且与 HIP 版本无关） |
+
+判据是"差异在哪一层"：类型名/缺失重载这类能由头文件补的进层；落在函数体、控制流里的只能改源文件。
+
+重建代价（本机实测，`build210` 上的边数）：
 
 | 改的文件 | 重建边数 | 时间 |
 | --- | --- | --- |
-| `TensorTopK.hip` 这类单点 `.hip`（现在由 `cuda/TensorTopK.cu` 经 hipify 产出） | 1 个 TU + 重链接（实测 8 条边） | 1.0 min |
-| `KernelUtils.cuh` / `Macros.h` 这类被广泛包含的头 | 256 条边（约 218 个 TU） | 约 25 min |
+| `cuda/TensorTopK.cu` → `hip/TensorTopK.hip`（单点 `.hip`） | 1 个 TU + 重链接（实测 8 条边） | 1.0 min |
+| `cuda/KernelUtils.cuh` → 被广泛包含的头 | 256 条边（约 218 个 TU） | 约 25 min |
+| `umbrella.h`（强制预包含，改了就是全量） | 全部 HIP 目标 | 与全量构建同量级 |
 
-改完源码树里的文件会把它的 `LastWriteTime` 置为当前时间。`Copy-Item` 默认连同源文件的旧时间戳一起复制，若目标的 `.obj` 恰好比它新，ninja 会认为没变、跳过重编，留下静默的旧二进制——这一条曾经是隐患。
+装回 `.hip` 时会把文件的 `LastWriteTime` 置为当前时间（`hipify-one.ps1 -Write` / 覆盖脚本都这么做）。`Copy-Item` 默认连同源文件的旧时间戳一起复制，若目标的 `.obj` 恰好比它新，ninja 会认为没变、跳过重编，留下静默的旧二进制——这一条曾经是隐患。
 
-**顺序必须是 hipify → apply。** 反了会被 hipify 覆盖。
+**顺序必须是 hipify → apply。** 先打 `series` 再 hipify；反过来会被产出的 `.hip` 覆盖掉。
 
 改动内容（细节见 `patches/README.md`）：
 
-- `HIPHooks.cpp` 的 `compiledWithMIOpen()` 改为按 `#ifdef USE_MIOPEN` —— 否则 conv/BN 会被路由到不存在的 MIOpen。
+- `CUDAHooks.cpp` 的 `compiledWithMIOpen()` 改为按 `#ifdef USE_MIOPEN` —— 否则 conv/BN 会被路由到不存在的 MIOpen。
 - `LoadHIP.cmake` 补 `HIP_VERSION_CLEAN` 的 `else()` 分支、`ROCM_VERSION_DEV_INT` 不计构建号、三个 `find_package` 降 QUIET —— 否则 `torch.version.hip=None`、算出 8.2.7 这种假版本。
-- `caffe2/CMakeLists.txt` / `torch/CMakeLists.txt` 各加一次 `rocm_compat_attach()`。
+- `caffe2/CMakeLists.txt` / `torch/CMakeLists.txt` 各加一次 `rocm_compat_attach()`；`c10/CMakeLists.txt` 给 `c10_hip` 也加一次。
 - `cmake/Dependencies.cmake` 给 `--offload-compress` 加版本门控、把 MIOpen/hipblaslt 移出链接列表。
 - `aten/src/ATen/CMakeLists.txt` 把 `native_miopen`/`miopen` 源列表包进 `if(USE_MIOPEN)`。
-- hipify 产物里的 API 适配（4 个 override，合计 71 行）：`HIPBlas.cpp`（56 行）、`KernelUtils.cuh`（12 行）、
-  `HIPHooks.cpp`（8 行）、`HIPMallocAsyncAllocator.cpp`（5 行）
-  —— **重跑 hipify 会全部丢失，必须用 override 覆盖回去**。
-  （`TensorTopK` 的改动在 `cuda/TensorTopK.cu`，属于 `series`；`HIPSparseBlas` / `HIPEvent.h` /
-  `HIPDataType.h` / `Module.cpp` / `Macros.h` 与 `hipify(上游源)` 逐字节一致，已从 override 里删掉。）
-- `KernelUtils.cuh` 是两参模板（`template <typename T, bool wait_for_commit = true>`，含 `if constexpr`），
-  对 v2.10.0 的单参调用向后兼容，`ROCm/pytorch release/2.10` 的两参调用才编得过。
-- `Macros.h` 里 device printf 参数的 `static_cast<unsigned int>` 不是我们加的：hipify 自己就会补，
-  删掉这份 override 之后照样编得过。
+- `cuda/KernelUtils.cuh` 的 `__half2` 用双参构造（5.7 的 `x/y` 是 `unsigned short`，直接赋 `__half` 编不过；CUDA 同样支持双参构造）。
+- `TensorTopK.cu` 的 `maxBlocksPerMultiProcessor` 折算（见第 9 节）。
 
-`verify.ps1` 第 3 节会告诉你：HEAD 是什么、hipify 跑了没有（产物数量）、补丁是"还没打"还是"已打"、
-4 个 override 哈希是否全部一致。
+`verify.ps1` 第 3 节会告诉你：HEAD 是什么、hipify 跑了没有（产物数量）、`series` 里每个补丁是"还没打"还是"已打"。
 
 ---
 
@@ -371,7 +372,7 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 训练 | loss 2.2951 → 1.8921、eval 差 0.0、1.43 ms/iter、VRAM 69 MB |
 | 性能 | matmul 2048³ 9.02 TFLOPS、4096³ 9.68 TFLOPS、conv 2.64 TFLOPS、`copy_` 767 GB/s |
 | 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
-| 层侧改动 | 0 行 CMake、0 处接口；4 个 override（`KernelUtils.cuh` 升两参）+ 1 处 `.cu` 源码补丁 |
+| 层侧改动 | 0 行 CMake、0 处接口；5 个源码补丁（CMake 5 文件、`TensorTopK.cu`、`c10/CMakeLists.txt`、`KernelUtils.cuh`、`CUDAHooks.cpp`），0 个 override |
 
 `topk` 那个坑已修在层里，起因是**本层的 override 与 fork 实现错配**，不是上游 bug：层里整文件覆盖
 `hip/TensorTopK.hip`（因为 5.7 缺 `maxBlocksPerMultiProcessor`），覆盖时用的是通用
@@ -408,7 +409,7 @@ rocm-compat/
 ├── src/                      5 个桩
 ├── bin/                      hipcc / hipconfig 垫片
 ├── cmake/rocm-compat.cmake   接线
-└── patches/                  series/（源码补丁）+ overrides/（hipify 产物）+ 两份 apply 脚本
+└── patches/                  series/（源码补丁）+ 三份脚本（apply / sync / hipify-one）
 ```
 
 层共 57 个文件、约 0.8 MB（不含 `build/`），可整目录拷走。
