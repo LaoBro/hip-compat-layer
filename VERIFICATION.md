@@ -57,29 +57,46 @@
 | `topk(4×16384, k=5)` 单独跑 | 挂死 |
 | `topk(4×1024, k=5)`（改第一版修复后） | 仍然挂死 |
 
-根因：`TensorTopK.hip` 按 `should_use_multiblock()` 的启发式分流，小/中 slice 走 **sbtopk 单块路径**。
-该路径在这个栈上（HIP 5.7 + gfx906 + wave64）不收敛：radixSelect 内核一直转，GPU 永远不返回。
-与 fork 无关 —— 两棵树的 `TensorTopK.hip` 只在 **mbtopk 的 occupancy 估算**上有差异（5.7 缺
-`regsPerMultiprocessor` / `maxBlocksPerMultiProcessor` 字段，层里给回退值），出问题的 sbtopk 两边一模一样。
+根因（**是 PyTorch 的 bug，不是 HIP 运行时**）：`ROCm/pytorch release/2.10` 把 ROCm 侧的
+`radixSelect` 换成了"动态 LDS 缓存 + 双缓冲计数"的新实现（`SortingRadixSelect.cuh` 的 `#else` 分支），
+其中 `countRadixAggregateCounts` 需要 `2 缓冲 × 32 warp × 4 radix 桶 = 256` 个 int 的 shared。
+fork 的 **mbtopk** 已经按这个尺寸声明（`__shared__ int smem[256]`，源码里还写着这句算式），
+但 **sbtopk 那一半仍是旧的 `__shared__ int smem[32]`**。于是：
 
-修复：override 里让 ROCm 侧一律走 mbtopk（多块路径，带完整 `__syncthreads` 与前缀和）：
+| 情形 | 实际写入下标 | 数组容量 |
+| --- | --- | --- |
+| blockDim=1024、warpSize=64 → 16 warp，buffer 0 | `0…63` | `0…31` |
+| 第二个缓冲（`buffer_index=1`，offset=32×4） | `128…191` | `0…31` |
+
+越界部分踩到相邻的静态 shared（`dataSmemSize` / `dataSizeRemaining`），这两个值决定后续
+`countRadixLoop` 的循环边界，被写成垃圾后内核永不返回 → Windows TDR。因为**第一次 dispatch 就
+越界**，所以任何 slice_size 都挂，与 k、与启发式阈值都无关。
+
+修复：把 sbtopk 的 `smem` 按 ROCm 需要声明成 256 个 int（v2.10.0 的老 radixSelect 只用前 4 个，
+声明大一些对它无副作用），启发式恢复上游原样，sbtopk 继续可用：
 
 ```cpp
 #if defined(USE_ROCM)
-  return true;   // sbtopk 在本机任何 slice_size 都死锁
+  __shared__ int smem[256];   // 2 * (1024/32) * 4
+#else
+  __shared__ int smem[32];
 #endif
 ```
+
+中间曾用"ROCm 一律走 mbtopk"（`return true`）绕过，能治症状但代价是大 k 之外的小 topk 也走多块路径；
+现在按真实尺寸修，绕过的分支已撤掉。
 
 验证（重启后实测，全部 exit 0，GPU 保持健康）：
 
 | 用例 | 结果 |
 | --- | --- |
-| `topk(4×1024, k=5)` | ✅ 之前必挂 |
+| `topk(4×1024, k=5)` | ✅ 之前必挂，现在走 sbtopk 正常 |
 | `topk(4×16384, k=5)` | ✅ |
 | `topk(1×16384, k=5)` | ✅ 单 slice 边界 |
 | `topk(4×16384, k=100)` | ✅ |
 | `topk(64×4096, k=10)` | ✅ |
-| 数值 vs CPU | 5 组 `value_err = 0.000e+00`，索引集合完全一致 |
+| `topk(4×40000, k=7)` / `topk(200×8192, k=33)` | ✅ 大 slice，走 mbtopk |
+| 数值 vs CPU | 7 组 `value_err = 0.000e+00`，索引集合完全一致 |
 | `sort(4×16384)` | ✅ 未被误伤 |
 | 完整 `matrix210.py` + 探活 | ✅ `MATRIX_OK`，矩阵**之后**探活正常（此前必崩） |
 
@@ -88,12 +105,12 @@
 （matmul 2048³ 8.18 TFLOPS、4096³ 9.75 TFLOPS、conv 2.31 TFLOPS、`copy_` 895 GB/s，处于同水平波动）、
 `verify.ps1 -Fast` 全项 PASS。
 
-**上游同样受影响，也已在 `build210` 上重建验证。** 上游树此前没铺这三个 override，`-Verify` 显示
-`KernelUtils.cuh` 与 `TensorTopK.hip` 两个 differ；铺上后重建 256 条边（24.9 分钟，`NINJA_EXIT=0`），
-结果与 fork 一致：topk 5 组 `value_err` 0.000e+00 / 索引集合一致、完整 `matrix210.py` 报 `MATRIX_OK`
-且**紧随其后探活正常**（这正是原先必崩的位置）、`SMOKE_PASS` / `VERIFY2_OK` / `TRAIN_OK` 全绿，
-19:00 之后 TDR 事件 0 条。也就是说这不是 fork 的问题，任何按官方 2.10.0 + 本层编出来的
-`torch_hip.dll` 都会中招，必须带上这个 override。
+**上游 v2.10.0 不受这个 bug 影响**：它的 `SortingRadixSelect.cuh` 还是老三段式（`countRadixUsingMask` +
+`findPattern`，只用 `smem[0..3]`），所以 `smem[64]` 够用，12-02 那轮就能跑通全部 topk。两棵树各自
+重建验证过（上游 7 条边 / 1 分钟，fork 7 条边 / 1.1 分钟，均 `NINJA_EXIT=0`），topk 全组、`matrix210.py`
+之后探活、`verify2.py` 数值一致；19:00 之后 TDR 事件 0 条。override 仍两树共用同一份，因为
+`smem[256]` 对老实现无副作用。
+
 
 ### fork 裸树的三个前置
 
@@ -109,6 +126,7 @@
 | `cmtdStore<T,false>` 无匹配（19 处） | fork 改为 `template <typename T, bool wait_for_commit = true>` | override 换成两参版（第二参带默认值，上游仍可编） |
 | `non-scalar arg to printf` | fork 的 `Macros.h` 裸传 `blockIdx.x`，HIP 坐标是位域 | 用上游同内容 `Macros.h` 覆盖（补 12 行 `static_cast<unsigned int>`） |
 | `regsPerMultiprocessor` 未 guard | fork 未跟随 5.7 的 prop 结构 | 层里 `Module.cpp` 整文件 override 自动生效 |
+| `sbtopk` 的 `smem` 只有 32 个 int | fork 换了 LDS 缓存版 `radixSelect`（要 256 个 int），但只把 mbtopk 的缓冲区放大了，sbtopk 漏改 | override 里 sbtopk 也声明 256 个 int，见上一节 |
 
 ### 复现
 

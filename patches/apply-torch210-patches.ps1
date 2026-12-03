@@ -76,6 +76,14 @@ $same = 0; $differ = 0; $missing = 0
 $differList = @()
 $staleList  = @()
 
+# 往某个目录里写文件会把该目录的 mtime 顶到当前时间，而 CMake 把
+# 「生成目录」本身也当成编译单元的隐式输入（ninja explain 会显示
+# "obj older than most recent input .../aten/src/ATen/native/hip"）。
+# 结果：改一个 .hip 会让该目录下 200+ 个 TU 全部判脏、重编 25 分钟。
+# 所以铺文件前先记住目录时间戳，铺完再还原——文件的 mtime 仍是新的，
+# 只有被改的那一个 TU 会重编。
+$dirTimes = @{}
+
 foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     $parts = $line -split '\s+', 2
@@ -106,6 +114,8 @@ foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
         Write-Host ("  [differs] {0}" -f $rel) -ForegroundColor Yellow
         continue
     }
+    $dir = Split-Path -Parent $dstF
+    if (-not $dirTimes.ContainsKey($dir)) { $dirTimes[$dir] = (Get-Item -LiteralPath $dir).LastWriteTime }
     Copy-Item -LiteralPath $srcF -Destination $dstF -Force
     # Copy-Item 会把源文件的 LastWriteTime 一并带过来（override 可能是几天前改的）。
     # 若目标 .obj 比这个时间新，ninja 会认为"没变"而跳过重编，静默留下旧二进制。
@@ -118,6 +128,12 @@ foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
 if ($staleList.Count -gt 0) {
     Write-Host ("`n[warn] MANIFEST 与 overrides 源文件不一致（{0} 个）：本次已按源文件哈希判定，请更新清单" -f $staleList.Count) -ForegroundColor Yellow
     $staleList | ForEach-Object { "  - $_" }
+}
+
+# 还原被写过的目录时间戳，避免该目录下所有 TU 一起判脏
+foreach ($k in $dirTimes.Keys) {
+    try { (Get-Item -LiteralPath $k).LastWriteTime = $dirTimes[$k] }
+    catch { Write-Host ("  [warn] 目录时间戳还原失败: {0}" -f $k) -ForegroundColor Yellow }
 }
 
 Write-Host ("`n覆盖清单：一致 {0} / 已覆盖或待覆盖 {1} / 目标缺失 {2}（共 {3}）" -f $same, $differ, $missing, ($same + $differ + $missing))

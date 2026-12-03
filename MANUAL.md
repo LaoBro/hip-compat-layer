@@ -372,9 +372,11 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
 | 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
 
-`topk` 的坑已修在层里：`TensorTopK.hip` 的 sbtopk（单块路径）在 HIP 5.7 + gfx906（wave64）上不收敛，
-`topk` 会把 GPU 打进 TDR（之后任何进程提交 kernel 都失败，需重启）。override 已让 ROCm 侧一律走
-mbtopk，实测 1024/4096/16384、k=5/100、单 slice 与批量全部通过且数值与 CPU 逐位一致。
+`topk` 的坑已修在层里，是 **fork 的一个越界写**，与 HIP 运行时无关：`ROCm/pytorch release/2.10`
+把 ROCm 侧的 `radixSelect` 换成"LDS 缓存 + 双缓冲计数"的实现，`countRadixAggregateCounts` 需要
+`2×32×4 = 256` 个 int 的 shared；fork 的 mbtopk 已经改成 `smem[256]`，sbtopk 那半边却还是
+`smem[32]`，第一次 dispatch 就越界写、踩坏相邻的 `dataSmemSize`，内核永不返回 → 整机 TDR。
+override 把 sbtopk 也声明成 256，启发式恢复原样，topk 两种路径都实测通过、数值与 CPU 逐位一致。
 细节与复现见 `VERIFICATION.md`。
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；

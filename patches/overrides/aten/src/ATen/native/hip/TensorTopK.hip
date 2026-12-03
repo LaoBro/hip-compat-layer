@@ -51,7 +51,13 @@ __global__ void gatherTopK(at::cuda::detail::TensorInfo<const T, IndexType> inpu
   // Indices are limited to integer fp precision, so counts can fit in
   // int32, regardless of IndexType
 #if defined(USE_ROCM)
-  __shared__ int smem[64];
+  // 2 个缓冲 × 最多 32 个 warp × 4 个 radix 桶 = 256 个 int。
+  // ROCm 的 countRadixAggregateCounts 用 buffer_index * MAX_WARPS * RADIX_SIZE 做双缓冲，
+  // 第二个缓冲从 smem[128] 开始；v2.10.0 只写 smem[0..3]，所以 64 个也够，
+  // 但 ROCm/pytorch release/2.10 换成了 LDS 缓存版 radixSelect 后仍留 smem[32]，
+  // 结果第二个缓冲以及 blockDim≥256 时的第一个缓冲都写到数组外，踩坏相邻的静态 shared
+  // （dataSmemSize / dataSizeRemaining），循环边界变垃圾值，内核永不返回 → 整机 TDR。
+  __shared__ int smem[256];
 #else
   __shared__ int smem[32]; // one per each warp, up to warp limit
 #endif
@@ -762,10 +768,10 @@ bool should_use_multiblock(int64_t num_slices, int64_t slice_size) {
   if (num_slices > std::numeric_limits<uint32_t>::max() ||
       slice_size > std::numeric_limits<uint32_t>::max()) return false;
 #if defined(USE_ROCM)
-  // 5.7 / gfx906 实测：sbtopk（单块路径）在本机任何 slice_size 都会死锁 ——
-  // slice 1024 与 16384 均实测把整机 GPU 打进 TDR（radixSelect 内核不收敛），
-  // 而 mbtopk（多块路径）在 16384 上正常工作。因此 ROCm 侧统一走 mbtopk。
-  return true;
+  // 曾一度无条件 return true（让 ROCm 全走 mbtopk）来绕开 sbtopk 的 TDR。
+  // 真正的根因是上面 sbtopk 的 smem 只有 32 个 int 而 ROCm 版 radixSelect 要 256 个
+  // （fork 的 mbtopk 已经把同一处修成 smem[256]，sbtopk 这半边漏了）。
+  // smem 按 256 声明后 sbtopk 可正常使用，故保留上游启发式。
 #endif
   // This heuristics is based on the experiment in https://github.com/pytorch/pytorch/pull/74267
   return (num_slices <= 20 && slice_size >= 20000) ||
