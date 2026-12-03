@@ -3,11 +3,15 @@
   把 PyTorch 2.10.0（gfx906 / Windows / HIP SDK 5.7）的源码侧改动打回一棵新树。
 
 .DESCRIPTION
-  分两段：
-    01-torch-source.patch  —— 受 git 跟踪的 CMake 语义改动，git apply 即可（幂等）
-    overrides\             —— hipify 生成树里的手改文件，整文件覆盖（幂等，带 sha256 清单）
+  分两段，按"是不是源头文件"划分：
+    series\*.patch  —— 打在 cuda\ 这种真正的源文件上，由 LaoBro/pytorch 的
+                       hip57-win/2.10 分支用 git format-patch 导出（幂等）。
+                       基线见 baseline.txt；改了分支就重跑 sync-from-fork.ps1。
+    overrides\      —— hipify 生成树（hip\）里的文件，整文件覆盖（幂等，带 sha256 清单）。
+                       这些路径在 ROCm/pytorch 里根本不存在，只能覆盖，不放进 git。
 
-  前置条件：源码树是 v2.10.0(449b176)，并且已经跑过 hipify（overrides 才有着落点）。
+  前置条件：源码树是 ROCm/pytorch release/2.10（基线 7abad84），并且已经跑过 hipify
+  （overrides 才有着落点）。
 
 .EXAMPLE
   .\apply-torch210-patches.ps1
@@ -24,11 +28,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here  = $PSScriptRoot
-$patch = Join-Path $here '01-torch-source.patch'
+$series = Join-Path $here 'series'
 $ovr   = Join-Path $here 'overrides'
 
 if (-not (Test-Path -LiteralPath $TorchRoot)) { throw "源码树不存在: $TorchRoot" }
-if (-not (Test-Path -LiteralPath $patch))     { throw "找不到补丁: $patch" }
+$patches = @(Get-ChildItem -LiteralPath $series -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
+if ($patches.Count -eq 0) { throw "series 里没有补丁: $series" }
 
 function Fail($msg) { Write-Host "[FAIL] $msg" -ForegroundColor Red; exit 1 }
 
@@ -45,27 +50,33 @@ function Invoke-Git {
 }
 
 $head = (& git -C $TorchRoot rev-parse --short HEAD 2>$null)
-$expect = '449b176'
-Write-Host ("源码树 HEAD: {0}（期望 {1}）" -f $head, $expect)
+$expect = '7abad84'
+Write-Host ("源码树 HEAD: {0}（基线 {1}）" -f $head, $expect)
 if ($head -ne $expect) {
-    Write-Host "[warn] HEAD 与预期的 v2.10.0 不一致，补丁可能打不上" -ForegroundColor Yellow
+    Write-Host "[warn] HEAD 与基线不一致，补丁可能打不上（见 baseline.txt）" -ForegroundColor Yellow
 }
 
-# ---------- 1. CMake 语义改动 ----------
-$canApply       = (Invoke-Git @('-C', $TorchRoot, 'apply', '--check', $patch)) -eq 0
-$alreadyApplied = (Invoke-Git @('-C', $TorchRoot, 'apply', '--check', '-R', $patch)) -eq 0
+# ---------- 1. 源码补丁（series） ----------
+# 判据：能正向 apply = 没打过；能反向 apply = 已打过。两者都不成立说明树被改乱了，
+# 此时不能"跳过继续"，否则会把半套补丁当成全套，跟当初静默覆盖 .hip 是同一种失败。
+$applied = 0
+foreach ($p in $patches) {
+    $canApply       = (Invoke-Git @('-C', $TorchRoot, 'apply', '--check', $p.FullName)) -eq 0
+    $alreadyApplied = (Invoke-Git @('-C', $TorchRoot, 'apply', '--check', '-R', $p.FullName)) -eq 0
 
-if ($canApply) {
-    if ($Verify) {
-        Write-Host "[verify] 01-torch-source.patch 可以打（尚未应用）" -ForegroundColor Yellow
+    if ($canApply) {
+        if ($Verify) {
+            Write-Host ("[verify] {0} 可以打（尚未应用）" -f $p.Name) -ForegroundColor Yellow
+        } else {
+            if ((Invoke-Git @('-C', $TorchRoot, 'apply', $p.FullName)) -ne 0) { Fail ("{0} 应用失败" -f $p.Name) }
+            Write-Host ("[ok] {0} 已应用" -f $p.Name) -ForegroundColor Green
+            $applied++
+        }
+    } elseif ($alreadyApplied) {
+        Write-Host ("[ok] {0} 已是应用状态，跳过" -f $p.Name) -ForegroundColor Green
     } else {
-        if ((Invoke-Git @('-C', $TorchRoot, 'apply', $patch)) -ne 0) { Fail "01-torch-source.patch 应用失败" }
-        Write-Host "[ok] 01-torch-source.patch 已应用" -ForegroundColor Green
+        Fail ("{0} 既打不上、也不符合当前内容：这棵树不是「基线 + 本补丁集」，请手工核对" -f $p.Name)
     }
-} elseif ($alreadyApplied) {
-    Write-Host "[ok] 01-torch-source.patch 已是应用状态，跳过" -ForegroundColor Green
-} else {
-    Fail "01-torch-source.patch 既打不上、也不符合当前内容：源码树不是 v2.10.0 + 本补丁的状态，请手工核对"
 }
 
 # ---------- 2. hipify 生成树里的手改文件 ----------

@@ -177,7 +177,8 @@ $mustFiles = @(
   'make-stubs.ps1'
   'patches\apply-sdk-patches.ps1'
   'patches\apply-torch210-patches.ps1'
-  'patches\01-torch-source.patch'
+  'patches\baseline.txt'
+  'patches\sync-from-fork.ps1'
   'patches\overrides\MANIFEST.sha256'
   # 层自带工具（分发时随层走，自检也要覆盖自己）
   'verify.ps1'
@@ -320,15 +321,21 @@ elseif (Test-Path $SrcDir) {
   elseif ($hipCount -gt 0) { Warn "hipify 产物只有 $hipCount 个文件，像是没跑完" }
   else { Warn "源码树里没有 aten/src/ATen/hip、native/hip、c10/hip —— 还没跑 hipify（overrides 无处落位，configure 会直接失败）" }
 
-  # 01 补丁：可用 = 未打；可反打 = 已打；都不是 = 树不是 v2.10.0 基线
-  $patchPath = Join-Path $CompatDir 'patches\01-torch-source.patch'
-  if (Test-Path $patchPath) {
-    $canApply = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', $patchPath)) -eq 0
-    $applied = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', '-R', $patchPath)) -eq 0
-    if ($applied) { Pass '01-torch-source.patch 已应用（5 个 CMake 文件与补丁吻合）' }
-    elseif ($canApply) { Fail '01-torch-source.patch 还没打（先跑 patches\apply-torch210-patches.ps1）' }
-    else { Fail '01-torch-source.patch 既打不上也不吻合：这棵树不是 v2.10.0 基线，或 CMake 文件已被别的东西改过' }
-  } else { Fail "找不到 $patchPath" }
+  # 源码补丁（series）：每一份都必须处于"已打"状态；能正向打说明漏了一刀，
+  # 两种都不成立说明这棵树不是「基线 + 本补丁集」。
+  $series = @(Get-ChildItem (Join-Path $CompatDir 'patches\series') -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
+  if ($series.Count -eq 0) { Fail 'patches\series 里没有补丁' }
+  $notApplied = @(); $unknown = @()
+  foreach ($sp in $series) {
+    $applied = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', '-R', $sp.FullName)) -eq 0
+    if (-not $applied) {
+      $canApply = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', $sp.FullName)) -eq 0
+      if ($canApply) { $notApplied += $sp.Name } else { $unknown += $sp.Name }
+    }
+  }
+  if ($unknown.Count -gt 0) { Fail ("以下补丁既打不上也不吻合（树不是基线 + 补丁集）：{0}" -f ($unknown -join ', ')) }
+  elseif ($notApplied.Count -gt 0) { Fail ("补丁还没打：{0}（先跑 patches\apply-torch210-patches.ps1）" -f ($notApplied -join ', ')) }
+  else { Pass ("源码补丁 {0} 个全部已应用（基线见 patches\baseline.txt）" -f $series.Count) }
 
   # overrides：清单里的文件必须在位且哈希等于清单
   $manPath = Join-Path $CompatDir 'patches\overrides\MANIFEST.sha256'

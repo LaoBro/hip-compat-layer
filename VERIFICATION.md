@@ -77,9 +77,9 @@
 `get_items_per_thread` 用了它（`cuda/TensorTopK.cu:824`）—— fork 原版在 5.7 上编不过，于是整文件
 替换，替换时把 fork 的 ROCm 专用 sbtopk 一并换成了通用实现。
 
-修复：override 改成"**fork 的 ROCm 分支原样保留 + 只做 5.7 字段折算**" —— ROCm 下走 fork 的 warp
-级压缩实现（自带 `smem[256]`、与 `radixSelect` 双缓冲自洽），`#else` 保留通用实现但不参与 ROCm
-构建；`should_use_multiblock` 保持上游启发式（中间那版"ROCm 一律走 mbtopk"的绕过已撤）。
+修复（第一版，已废弃）：override 改成"fork 的 ROCm 分支原样保留 + 只做 5.7 字段折算"。能跑通，
+但只要这份手写副本还在，`.cu` 与 `.hip` 就仍然可能各自演进——**第二版把这个 override 整个删掉了**，
+见下面「最终修法」。
 
 **更正（2026-12-04）**：早先版本把 fork 的 `.cu` 当成了 `smem[32]`，据此写过一条"PR #174837 漏改
 sbtopk"的时间线。该说法作废 —— `release/2.10` 的 `cuda/TensorTopK.cu` 里 sbtopk 本来就有两套实现：
@@ -113,11 +113,35 @@ ROCm 分支从来没漏改，`release/2.10` 与 `main` 都不需要修；之前�
 走同一套文件。两棵树都重建过（`NINJA_EXIT=0`），topk 全组、`matrix210.py` 之后探活、`verify2.py`
 数值与修复前逐位一致。
 
+### 最终修法：删掉这份 override，改 `.cu`（2026-12-04）
+
+第一版修法仍然是"整文件覆盖 hipify 产物"，病根没除：覆盖件与源文件可以静默分叉，而哈希清单只能
+证明"没人动过这份副本"。于是把改动退回到源文件：
+
+| 项 | 做法 |
+| --- | --- |
+| 改哪 | `aten/src/ATen/native/cuda/TensorTopK.cu`，`get_items_per_thread()` 里 10 行（`#if defined(ROCM_COMPAT_HAS_PROP_REGS) && !ROCM_COMPAT_HAS_PROP_REGS` 折算 `regs_per_mp` / `max_blocks_per_mp`） |
+| 怎么分发 | 进 `patches/series/0002-topk-*.patch`，由 `LaoBro/pytorch` 的 `hip57-win/2.10` 分支 `git format-patch` 导出 |
+| `.hip` 从哪来 | hipify 从该 `.cu` 生成（1103 行，保留 `#ifndef USE_ROCM` / `#else` 双分支，ROCm 侧是 `reserveWarpSpace` + `smem[256]`）；层里不再存这份文件 |
+| 可复现性 | `patches/hipify-one.ps1` 秒级重跑 hipify 并断言"树里那份 == 产物"，不再是"看起来一样" |
+
+实测（fork 树，`build210-amd`）：
+
+| 项 | 结果 |
+| --- | --- |
+| 重编 | 8 条边 / **1.0 min**，`NINJA_EXIT=0`（只重编 TensorTopK 一个 TU + 链路） |
+| `hipify(cuda/TensorTopK.cu)` vs 树里的 `.hip` | 逐字节一致（`[ok] 树里那份与 hipify 产物逐字节一致`） |
+| `topk` 5 组 | ✅ 全部 `value_err=0.000e+00`、索引集合一致 |
+| `matrix210.py` + 探活 | ✅ `MATRIX_OK`（仅 triton / profiler 两项预期 FAIL），之后 `ALIVE 0.0` |
+| `verify2.py` | ✅ matmul 4.109e-05、conv 5.971e-06 —— 与迁移前**逐位相同** |
+| `apply-torch210-patches.ps1 -Verify` | ✅ 两份补丁均"已是应用状态"，9 个 override 全一致 |
+
+
 
 ### fork 裸树的三个前置
 
 1. `third_party` 40 个 submodule 全空 —— 从已编好的上游树整份拷贝（排除 `.git`）。
-2. `01-torch-source.patch` 可直接打，`git apply --check` 干净。
+2. `patches/series/*.patch` 可直接打（`git apply --check` 干净），基线见 `patches/baseline.txt`。
 3. 先跑 `python tools/amd_build/build_amd.py` 生成 hipify 产物（12 个目录），否则 configure 报
    `HIPConfig.h.in does not exist` / `add_subdirectory "src/THH"`。
 
@@ -128,7 +152,7 @@ ROCm 分支从来没漏改，`release/2.10` 与 `main` 都不需要修；之前�
 | `cmtdStore<T,false>` 无匹配（19 处） | fork 改为 `template <typename T, bool wait_for_commit = true>` | override 换成两参版（第二参带默认值，上游仍可编） |
 | `non-scalar arg to printf` | fork 的 `Macros.h` 裸传 `blockIdx.x`，HIP 坐标是位域 | 用上游同内容 `Macros.h` 覆盖（补 12 行 `static_cast<unsigned int>`） |
 | `regsPerMultiprocessor` 未 guard | fork 未跟随 5.7 的 prop 结构 | 层里 `Module.cpp` 整文件 override 自动生效 |
-| `maxBlocksPerMultiProcessor` 不存在 | HIP 5.7 的 prop 结构里没这个字段，fork 的 `get_items_per_thread` 直接用了它 | `TensorTopK.hip` override 里做折算（`ROCM_COMPAT_HAS_PROP_REGS` 分支），**ROCm 侧的 sbtopk 仍用 fork 原实现** |
+| `maxBlocksPerMultiProcessor` 不存在 | HIP 5.7 的 prop 结构里没这个字段，fork 的 `get_items_per_thread` 直接用了它 | `cuda/TensorTopK.cu` 里加 `ROCM_COMPAT_HAS_PROP_REGS` 折算（进 `patches/series`），`hip/TensorTopK.hip` 由 hipify 生成 |
 
 ### 复现
 
@@ -149,8 +173,10 @@ pwsh -File D:\TheRock-probe\hip-compat-layer\verify.ps1 -Fast -SrcDir D:\TheRock
 ## 未覆盖（别当成已验证）
 
 - fork 的训练与性能基准已补齐。原来的"某个算子把 GPU 打进 TDR"已定位为**层里 `TensorTopK.hip`
-  override 用通用实现顶替了 fork 的 ROCm 实现**，现已换回 fork 分支；若日后再见整机挂死，
-  先确认 `apply-torch210-patches.ps1` 铺进去的是哪一版（比对 MANIFEST 里的哈希）。
+  override 用通用实现顶替了 fork 的 ROCm 实现**；该 override 已删除，改动退回到 `cuda/TensorTopK.cu`
+  （`patches/series/0002`）。若日后再见整机挂死，先跑
+  `patches/hipify-one.ps1 -Source aten/src/ATen/native/cuda/TensorTopK.cu`，确认树里的 `.hip`
+  与 hipify 产物逐字节一致——不一致就是又有人手改了产物。
 - 批量线代、MIOpen、hipBLASLt 真库、`torch.compile`、分布式在两者上都不支持，见 `MANUAL.md` 第 8 节。
 
 ## 非目标（不在本层范围）

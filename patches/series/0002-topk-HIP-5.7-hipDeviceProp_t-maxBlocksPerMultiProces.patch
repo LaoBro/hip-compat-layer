@@ -1,0 +1,53 @@
+From 35bd83385211c5a45db0faf7b955eac1395079aa Mon Sep 17 00:00:00 2001
+From: LaoBro <40093325+LaoBro@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:22:00 +0800
+Subject: [PATCH 2/2] =?UTF-8?q?topk:=20HIP=205.7=20=E7=9A=84=20hipDevicePr?=
+ =?UTF-8?q?op=5Ft=20=E6=B2=A1=E6=9C=89=20maxBlocksPerMultiProcessor?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+get_items_per_thread() 直接读 prop->regsPerMultiprocessor 和
+prop->maxBlocksPerMultiProcessor。这两个字段是 6.0 才加进 hipDeviceProp_t
+的，5.7 的 hip_runtime_api.h 里没有，编译期就报 no member。
+
+它们只参与 occupancy 估算，不影响正确性：缺字段时用 gfx9 的常量（每 CU
+64K 个 32 位 VGPR）+ maxThreadsPerMultiProcessor/BLOCK_THREADS 折算 block
+上限。ROCM_COMPAT_HAS_PROP_REGS 由兼容层 umbrella.h 强制注入；宏不存在时
+（官方 6.x/7.x 构建）走原路径，生成的机器码与上游一致。
+
+注意改的是 cuda/TensorTopK.cu，不是 hip/TensorTopK.hip：后者是 hipify 的
+输出，手改它会让 .cu 与 .hip 静默分叉。本仓库此前正是整体覆盖了
+hip/TensorTopK.hip（用一份旧的、只有通用实现的 hipify 产物），把上游 ROCm
+的 sbtopk（reserveWarpSpace + warp 级压缩 + smem[256]）换成了 CUDA 通用实现，
+在 gfx906 上越界写 shared、内核不收敛，最终把整机打进 TDR。
+---
+ aten/src/ATen/native/cuda/TensorTopK.cu | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/aten/src/ATen/native/cuda/TensorTopK.cu b/aten/src/ATen/native/cuda/TensorTopK.cu
+index b85619e..4d6dc98 100644
+--- a/aten/src/ATen/native/cuda/TensorTopK.cu
++++ b/aten/src/ATen/native/cuda/TensorTopK.cu
+@@ -820,8 +820,18 @@ int get_items_per_thread(uint64_t num_slices, uint64_t slice_size) {
+   constexpr int REGS_PER_BLOCK = REGS_PER_THREAD * BLOCK_THREADS;
+   cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+   int mpc = prop->multiProcessorCount;
++  // regsPerMultiprocessor / maxBlocksPerMultiProcessor 是 6.0+ 才有的字段，5.7 的
++  // hipDeviceProp_t 里没有，编译期直接报 no member。回退值只用于 occupancy 估算：
++  // gfx9 每 CU 的 VGPR 文件是 256KB（65536 个 32 位寄存器），每 CU 的 block 上限用
++  // 最大驻留线程数折算。ROCM_COMPAT_HAS_PROP_REGS 由兼容层 umbrella.h 强制注入；
++  // 宏不存在时（官方 6.x/7.x 构建）按字段存在处理，行为与上游一致。
++#if defined(ROCM_COMPAT_HAS_PROP_REGS) && !ROCM_COMPAT_HAS_PROP_REGS
++  int regs_per_mp = 65536;
++  int max_blocks_per_mp = prop->maxThreadsPerMultiProcessor / BLOCK_THREADS;
++#else
+   int regs_per_mp = prop->regsPerMultiprocessor;
+   int max_blocks_per_mp = prop->maxBlocksPerMultiProcessor;
++#endif
+   int blocks_per_mp = std::min(regs_per_mp / REGS_PER_BLOCK, max_blocks_per_mp);
+   int64_t items_per_thread = at::ceil_div((int64_t)(slice_size * num_slices), (int64_t)(mpc * blocks_per_mp * BLOCK_THREADS));
+   items_per_thread = std::max(MIN_ITEMS_PER_THREAD, std::min((int)items_per_thread, MAX_ITEMS_PER_THREAD)); // clamp to (4, 64)
+-- 
+2.56.1.windows.1
+

@@ -24,12 +24,15 @@ MIT 要求保留原始版权与许可声明——上述文件的文件头均已�
 
 - `aten/src/ATen/hip/{HIPBlas.cpp, HIPSparseBlas.cpp, HIPDataType.h, HIPEvent.h}`
 - `aten/src/ATen/hip/detail/HIPHooks.cpp`
-- `aten/src/ATen/native/hip/{KernelUtils.cuh, TensorTopK.hip}`
+- `aten/src/ATen/native/hip/KernelUtils.cuh`
 - `c10/hip/HIPMallocAsyncAllocator.cpp`
 - `torch/csrc/cuda/Module.cpp`
+- `torch/headeronly/macros/Macros.h`
 
 上游许可：BSD-3-Clause，Copyright (c) 2016-present, Facebook, Inc. 及其贡献者。
-`patches/01-torch-source.patch` 同样是针对 PyTorch 源码的修改，适用同一许可。
+`patches/series/` 下的补丁（`cmake/*`、`caffe2/CMakeLists.txt`、`torch/CMakeLists.txt`、
+`aten/src/ATen/CMakeLists.txt`、`aten/src/ATen/native/cuda/TensorTopK.cu`）同样是针对
+PyTorch 源码的修改，适用同一许可。
 
 即：**把这些补丁用于 PyTorch 时，PyTorch 自身的 BSD-3-Clause 条款继续适用**；
 本仓库不改变、也不再许可这些上游代码。

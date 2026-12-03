@@ -194,8 +194,8 @@ cd <层>\patches
 
 | 形式 | 内容 | 为什么这样 |
 | --- | --- | --- |
-| `01-torch-source.patch` | 5 个**受 git 跟踪**的 CMake 文件，12 个 hunk | 基线明确（v2.10.0 原文），`git apply` 最干净；已验证正向应用逐字节等于当前工作树，反向 `--check -R` 也通过 |
-| `overrides/`（10 文件 + `MANIFEST.sha256`） | hipify 生成、**不受 git 跟踪**的文件 | 基线是"hipify 自动产出"，别人机器上上下文未必对得上，整文件覆盖最稳 |
+| `series/*.patch` | 打在**真源文件**上：5 个 CMake 文件 + `aten/src/ATen/native/cuda/TensorTopK.cu` | 有 base、有 diff、有 blame；`git apply --check -R` 可反证与工作树逐字节吻合 |
+| `overrides/`（9 文件 + `MANIFEST.sha256`） | hipify 生成、在 `ROCm/pytorch` 里**根本不存在**的文件 | 没有可打补丁的源文件，只能整文件覆盖；改动前先确认它的 `cuda/` 源头是谁 |
 
 判定"已应用"用的是 **overrides 源文件自身的哈希**，`MANIFEST.sha256` 只作记录。改了 override 忘更新清单时，脚本会告警但仍按源文件覆盖（旧版本比 MANIFEST 哈希，会误判"已应用"而静默跳过）。
 
@@ -203,7 +203,7 @@ cd <层>\patches
 
 | 改的文件 | 重建边数 | 时间 |
 | --- | --- | --- |
-| `TensorTopK.hip` 这类单点 `.hip` | 1 个 TU + 重链接（7 条边） | 1.6 min |
+| `TensorTopK.hip` 这类单点 `.hip`（现在由 `cuda/TensorTopK.cu` 经 hipify 产出） | 1 个 TU + 重链接（实测 8 条边） | 1.0 min |
 | `KernelUtils.cuh` / `Macros.h` 这类被广泛包含的头 | 256 条边（约 218 个 TU） | 约 25 min |
 
 改完源码树里的文件会把它的 `LastWriteTime` 置为当前时间。`Copy-Item` 默认连同源文件的旧时间戳一起复制，若目标的 `.obj` 恰好比它新，ninja 会认为没变、跳过重编，留下静默的旧二进制——这一条曾经是隐患。
@@ -217,10 +217,10 @@ cd <层>\patches
 - `caffe2/CMakeLists.txt` / `torch/CMakeLists.txt` 各加一次 `rocm_compat_attach()`。
 - `cmake/Dependencies.cmake` 给 `--offload-compress` 加版本门控、把 MIOpen/hipblaslt 移出链接列表。
 - `aten/src/ATen/CMakeLists.txt` 把 `native_miopen`/`miopen` 源列表包进 `if(USE_MIOPEN)`。
-- hipify 产物里的 API 适配（10 个 override）：`HIPBlas.cpp`、`HIPSparseBlas.cpp`、`HIPDataType.h`、
-  `HIPEvent.h`、`KernelUtils.cuh`、`HIPMallocAsyncAllocator.cpp`、`TensorTopK.hip`、`Module.cpp`、
+- hipify 产物里的 API 适配（9 个 override）：`HIPBlas.cpp`、`HIPSparseBlas.cpp`、`HIPDataType.h`、
+  `HIPEvent.h`、`KernelUtils.cuh`、`HIPMallocAsyncAllocator.cpp`、`Module.cpp`、
   `HIPHooks.cpp`、`torch/headeronly/macros/Macros.h`
-  —— **重跑 hipify 会全部丢失，必须用 override 覆盖回去**。
+  —— **重跑 hipify 会全部丢失，必须用 override 覆盖回去**。（`TensorTopK` 已不在此列：它的改动在 `cuda/TensorTopK.cu`，属于 `series`。）
 - `KernelUtils.cuh` 是两参模板（`template <typename T, bool wait_for_commit = true>`，含 `if constexpr`），
   对 v2.10.0 的单参调用向后兼容，`ROCm/pytorch release/2.10` 的两参调用才编得过。
 - `Macros.h` 补回 device printf 参数的 `static_cast<unsigned int>`（fork 里裸传 `blockIdx.x`，HIP 坐标是位域，
@@ -326,7 +326,7 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | **换 5.7.x 小版本** | 不用动。`umbrella.h` 按 `HIP_VERSION_MAJOR < 6` 门控，5.7.x 全命中 |
 | **换 6.x / 7.x SDK** | 层自动失效（门控全关）。此时应该删掉 `-DROCM_COMPAT_DIR` 走原生路径，桩也随之不需要 |
 | **换架构（如 gfx90a）** | 层与架构无关；但要改 `PYTORCH_ROCM_ARCH`。若目标架构在 hipBLASLt 白名单内，桩就必须换成真库（桩返回 `NOT_SUPPORTED` 会让 addmm 报错） |
-| **换工程（非 PyTorch）** | 只需要第 0 节三步；`src/miopen_ops_stub.cpp`、`pystub.c`、`TensorTopK.hip` 这些是 PyTorch 专用，可整文件去掉，其余头/桩通用 |
+| **换工程（非 PyTorch）** | 只需要第 0 节三步；`src/miopen_ops_stub.cpp`、`pystub.c` 这些是 PyTorch 专用，可整文件去掉，其余头/桩通用 |
 | **换操作系统** | Linux 上这些缺口大多不存在（有 hipBLASLt/MIOpen），层无意义 |
 
 ---
@@ -376,9 +376,12 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 `hip/TensorTopK.hip`（因为 5.7 缺 `maxBlocksPerMultiProcessor`），覆盖时用的是通用
 （`#ifndef USE_ROCM`）实现，sbtopk 只按 `smem[0..3]` 假设声明 `smem[32]`；而 fork 的 `radixSelect`
 已是"LDS 缓存 + 双缓冲"版，`countRadixAggregateCounts` 要 `2×32×4 = 256` 个 int。第一次 dispatch
-就越界写、踩坏相邻的 `dataSmemSize`，内核永不返回 → 整机 TDR。现在 override 保留 fork 的 ROCm
-分支（自带 `smem[256]`），只做 5.7 字段折算；topk 两条路径都实测通过、数值与 CPU 逐位一致。
-细节与复现见 `VERIFICATION.md`。
+就越界写、踩坏相邻的 `dataSmemSize`，内核永不返回 → 整机 TDR。
+
+修法已经不是"再写一份 override"，而是**取消这份 override**：`TensorTopK` 的 5.7 折算改成
+`cuda/TensorTopK.cu` 里的一处 guard（进 `patches/series`），`hip/TensorTopK.hip` 由 hipify 从该
+`.cu` 产出（1103 行，带 ROCm 的 `reserveWarpSpace` + `smem[256]` 分支）。这样 `.cu` 与 `.hip`
+不可能再分叉——分叉正是那次事故的全部原因。细节与复现见 `VERIFICATION.md`。
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；
 conv 的落差完全来自没有 MIOpen。
@@ -404,7 +407,7 @@ rocm-compat/
 ├── src/                      5 个桩
 ├── bin/                      hipcc / hipconfig 垫片
 ├── cmake/rocm-compat.cmake   接线
-└── patches/                  01-torch-source.patch + overrides/ + 两份 apply 脚本
+└── patches/                  series/（源码补丁）+ overrides/（hipify 产物）+ 两份 apply 脚本
 ```
 
 层共 57 个文件、约 0.8 MB（不含 `build/`），可整目录拷走。

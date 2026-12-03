@@ -1,8 +1,39 @@
+From 39844dbdb75477ebb32efe1ba1765b8bdbb3732e Mon Sep 17 00:00:00 2001
+From: LaoBro <40093325+LaoBro@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:10:00 +0800
+Subject: [PATCH 1/2] =?UTF-8?q?cmake:=20=E8=AE=A9=20configure=20=E5=9C=A8?=
+ =?UTF-8?q?=20HIP=205.7=20/=20Windows=20=E4=B8=8A=E9=80=9A=E8=BF=87?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+5.7 缺三样 6.x 才有的东西，而 2.10 的 CMake 把这三样当成了必有：
+
+- MIOpen：Windows 的 HIP SDK 里没有 AI Libraries，但 ATen/CMakeLists.txt
+  无条件把 native/miopen、ATen/miopen 塞进 all_hip_cpp，即使 USE_MIOPEN=OFF
+  也会去编，死在 'miopen/miopen.h' file not found。
+- --offload-compress：6.x 的 hipcc 参数，5.7 的 clang 报 unknown argument。
+- HIP_VERSION 不带 "-<commit>" 后缀：HIP_VERSION_CLEAN 从未被赋值，
+  generate_torch_version.py 收到空的 --hip-version，torch.version.hip 变成 None。
+
+另外两处不是版本差异而是平台差异：ROCM_VERSION_DEV_INT 把构建号当 patch
+加权算出 8.2.7 这种假版本，把 "#if ROCM_VERSION >= 60xxx" 的分支全打开；
+hipblaslt 在 5.7 的 Windows 包里不存在，链接列表里要摘掉。
+
+只面向 gfx906 + HIP 5.7 + Windows；Linux 走 HIP 6.x/7.x，这些分支不触发。
+---
+ aten/src/ATen/CMakeLists.txt |  8 ++++++--
+ caffe2/CMakeLists.txt        | 15 +++++++++++++++
+ cmake/Dependencies.cmake     | 13 +++++++++----
+ cmake/public/LoadHIP.cmake   | 22 ++++++++++++++++------
+ torch/CMakeLists.txt         |  8 ++++++++
+ 5 files changed, 54 insertions(+), 12 deletions(-)
+
 diff --git a/aten/src/ATen/CMakeLists.txt b/aten/src/ATen/CMakeLists.txt
-index a3e841c..3aa5c5c 100644
+index bf6e0b0..a929add 100644
 --- a/aten/src/ATen/CMakeLists.txt
 +++ b/aten/src/ATen/CMakeLists.txt
-@@ -554,11 +554,15 @@ if(USE_ROCM)
+@@ -649,11 +649,15 @@ if(USE_ROCM)
      ${native_hip_linalg_cpp}
      ${cuda_generated_sources}
      ${ATen_HIP_SRCS}
@@ -21,7 +52,7 @@ index a3e841c..3aa5c5c 100644
  
  if(USE_XPU)
 diff --git a/caffe2/CMakeLists.txt b/caffe2/CMakeLists.txt
-index 6cbaecc..1810a49 100644
+index 9550c7f..a872c5f 100644
 --- a/caffe2/CMakeLists.txt
 +++ b/caffe2/CMakeLists.txt
 @@ -942,6 +942,16 @@ if(USE_ROCM)
@@ -41,7 +72,7 @@ index 6cbaecc..1810a49 100644
    if(USE_FLASH_ATTENTION)
      target_link_libraries(torch_hip PRIVATE __caffe2_aotriton)
    endif()
-@@ -1558,6 +1568,11 @@ endif()
+@@ -1564,6 +1574,11 @@ endif()
  target_include_directories(torch_cpu INTERFACE $<INSTALL_INTERFACE:include>)
  target_include_directories(torch_cpu PRIVATE ${Caffe2_CPU_INCLUDE})
  target_include_directories(torch_cpu SYSTEM PRIVATE "${Caffe2_DEPENDENCY_INCLUDE}")
@@ -54,7 +85,7 @@ index 6cbaecc..1810a49 100644
  target_compile_definitions(torch_cpu PRIVATE CAFFE2_BUILD_MAIN_LIB)
  if(USE_CUDA)
 diff --git a/cmake/Dependencies.cmake b/cmake/Dependencies.cmake
-index 903c212..f049a24 100644
+index 93fd2e5..fb3e32a 100644
 --- a/cmake/Dependencies.cmake
 +++ b/cmake/Dependencies.cmake
 @@ -1019,7 +1019,9 @@ if(USE_ROCM)
@@ -179,3 +210,6 @@ index 3a3ca0f..f9184a5 100644
  if(APPLE)
    target_compile_options(torch_python PRIVATE
        $<$<COMPILE_LANGUAGE:CXX>: -fvisibility=default>)
+-- 
+2.56.1.windows.1
+

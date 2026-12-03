@@ -1,0 +1,9 @@
+# 补丁集的基线：所有 series/*.patch 都是相对这个 commit 的增量。
+# 换基线 = 换 base_sha + 重跑 sync-from-fork.ps1 + 全量重测，不要只改这一行。
+repo=https://github.com/ROCm/pytorch
+base_branch=release/2.10
+base_sha=7abad84e478df8683e57609204b2114717558a5b
+
+# 补丁集的上游真相源：分支上的每个 commit 都必须能对应到 series 里的一个 .patch
+fork=https://github.com/LaoBro/pytorch
+fork_branch=hip57-win/2.10
