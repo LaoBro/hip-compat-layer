@@ -370,6 +370,7 @@ conv 的落差完全来自没有 MIOpen。
 rocm-compat/
 ├── README.md                 一页速览（接入 + 自检）
 ├── MANUAL.md                 本说明书
+├── VERIFICATION.md           验证台账（已验证对象 + 实测数据 + 复现步骤）
 ├── verify.ps1                自检（第 1/2/3/4/5/6 节与本文编号对应）
 ├── repair-hipcc.ps1          修 hipcc.bat.bat
 ├── make-stubs.ps1            单独编桩

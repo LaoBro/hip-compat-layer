@@ -47,6 +47,7 @@ pwsh -File verify.ps1 -SrcDir <树> -BuildDir <构建树>     # 再加构建树�
 | 文件 | 内容 |
 | --- | --- |
 | `README.md` | 本页：接入与自检 |
+| `VERIFICATION.md` | **验证台账**：哪些对象真编过、真跑过 GPU，含数据与复现步骤 |
 | `MANUAL.md` | **使用说明书**：逐项解释层里每个文件、章节编号与 `verify.ps1` 输出一致、故障排查表、已知限制、移植指南 |
 | `patches/README.md` | 源码侧补丁的操作卡（`01-torch-source.patch` + 10 个 override） |
 | `verify.ps1` | 可执行契约：31 项文件 + 符号面断言 + 构建树一致性 |
