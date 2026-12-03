@@ -372,11 +372,12 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
 | 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
 
-`topk` 的坑已修在层里，是 **fork 的一个越界写**，与 HIP 运行时无关：`ROCm/pytorch release/2.10`
-把 ROCm 侧的 `radixSelect` 换成"LDS 缓存 + 双缓冲计数"的实现，`countRadixAggregateCounts` 需要
-`2×32×4 = 256` 个 int 的 shared；fork 的 mbtopk 已经改成 `smem[256]`，sbtopk 那半边却还是
-`smem[32]`，第一次 dispatch 就越界写、踩坏相邻的 `dataSmemSize`，内核永不返回 → 整机 TDR。
-override 把 sbtopk 也声明成 256，启发式恢复原样，topk 两种路径都实测通过、数值与 CPU 逐位一致。
+`topk` 那个坑已修在层里，起因是**本层的 override 与 fork 实现错配**，不是上游 bug：层里整文件覆盖
+`hip/TensorTopK.hip`（因为 5.7 缺 `maxBlocksPerMultiProcessor`），覆盖时用的是通用
+（`#ifndef USE_ROCM`）实现，sbtopk 只按 `smem[0..3]` 假设声明 `smem[32]`；而 fork 的 `radixSelect`
+已是"LDS 缓存 + 双缓冲"版，`countRadixAggregateCounts` 要 `2×32×4 = 256` 个 int。第一次 dispatch
+就越界写、踩坏相邻的 `dataSmemSize`，内核永不返回 → 整机 TDR。现在 override 保留 fork 的 ROCm
+分支（自带 `smem[256]`），只做 5.7 字段折算；topk 两条路径都实测通过、数值与 CPU 逐位一致。
 细节与复现见 `VERIFICATION.md`。
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；

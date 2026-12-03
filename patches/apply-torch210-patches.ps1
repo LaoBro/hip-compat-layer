@@ -158,7 +158,7 @@ if ($missing -gt 0) {
 if ($differ -eq 0) {
     Write-Host "`n本次没有需要覆盖的文件，源码树时间戳未动，不需要重编。" -ForegroundColor Green
 } else {
-    Write-Host "`n本次覆盖了 {0} 个文件（其余 {1} 个一致、未触碰）：" -f $differ, $same -ForegroundColor Cyan
+    Write-Host ("`n本次覆盖了 {0} 个文件（其余 {1} 个一致、未触碰）：" -f $differ, $same) -ForegroundColor Cyan
     $differList | ForEach-Object { "  - $_" }
     $hdr = $differList | Where-Object { $_ -match '\.(h|cuh|hpp|cpp)$' }
     if ($hdr) {

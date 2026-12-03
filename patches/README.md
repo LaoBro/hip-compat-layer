@@ -46,7 +46,7 @@ D:\TheRock-probe\build-run.cmd
 | `aten/src/ATen/hip/HIPDataType.h` | 5.7 的 `hipDataType` 取值不全 |
 | `aten/src/ATen/hip/HIPEvent.h` | 两参 `hipStreamWaitEvent` 之类 |
 | `aten/src/ATen/native/hip/KernelUtils.cuh` | `cmtdStore` 两参模板（`wait_for_commit`），设备属性/launch 边界的兼容 |
-| `aten/src/ATen/native/hip/TensorTopK.hip` | `maxBlocksPerMultiProcessor` 缺失时的折算；**sbtopk 的 `smem` 按 ROCm 版 radixSelect 需要声明成 256 个 int** —— fork 只把 mbtopk 改了，sbtopk 留 32 个，越界写踩坏 `dataSmemSize`，内核永不返回、整机 TDR |
+| `aten/src/ATen/native/hip/TensorTopK.hip` | `maxBlocksPerMultiProcessor` 缺失时的折算；**sbtopk 必须用 fork 的 ROCm 分支实现**（自带 `smem[256]`，与 LDS 双缓冲 `radixSelect` 的尺寸自洽）。早先那版用通用（`#ifndef USE_ROCM`）实现覆盖，只把 `smem` 放大到 256 —— 能跑，但换掉了 fork 的 warp 压缩路径，`smem[32]` 时期正是它把整机打进 TDR |
 | `c10/hip/HIPMallocAsyncAllocator.cpp` | 5.7 的 `hipMallocAsync` 没有默认参数 |
 | `torch/csrc/cuda/Module.cpp` | `hipDeviceProp_t` 无 `uuid` / `regsPerMultiprocessor`，按 `ROCM_COMPAT_HAS_PROP_*` 关掉对应属性导出 |
 | `torch/headeronly/macros/Macros.h` | `CUDA_KERNEL_ASSERT_PRINTF` 等宏把 `blockIdx.x/threadIdx.x` 裸传进 device printf，补回 `static_cast<unsigned int>`（内容同 v2.10.0；`ROCm/pytorch release/2.10` 缺这一步，clang 报 non-scalar arg） |
