@@ -761,6 +761,12 @@ void launch(
 bool should_use_multiblock(int64_t num_slices, int64_t slice_size) {
   if (num_slices > std::numeric_limits<uint32_t>::max() ||
       slice_size > std::numeric_limits<uint32_t>::max()) return false;
+#if defined(USE_ROCM)
+  // 5.7 / gfx906 实测：sbtopk（单块路径）在本机任何 slice_size 都会死锁 ——
+  // slice 1024 与 16384 均实测把整机 GPU 打进 TDR（radixSelect 内核不收敛），
+  // 而 mbtopk（多块路径）在 16384 上正常工作。因此 ROCm 侧统一走 mbtopk。
+  return true;
+#endif
   // This heuristics is based on the experiment in https://github.com/pytorch/pytorch/pull/74267
   return (num_slices <= 20 && slice_size >= 20000) ||
       (num_slices > 20 && num_slices <= 40 && slice_size >= 10000) ||

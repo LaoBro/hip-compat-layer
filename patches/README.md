@@ -44,7 +44,7 @@ D:\TheRock-probe\build-run.cmd
 | `aten/src/ATen/hip/HIPDataType.h` | 5.7 的 `hipDataType` 取值不全 |
 | `aten/src/ATen/hip/HIPEvent.h` | 两参 `hipStreamWaitEvent` 之类 |
 | `aten/src/ATen/native/hip/KernelUtils.cuh` | `cmtdStore` 两参模板（`wait_for_commit`），设备属性/launch 边界的兼容 |
-| `aten/src/ATen/native/hip/TensorTopK.hip` | `maxBlocksPerMultiProcessor` 缺失时的折算 |
+| `aten/src/ATen/native/hip/TensorTopK.hip` | `maxBlocksPerMultiProcessor` 缺失时的折算；**ROCm 侧 topk 一律走 mbtopk** —— sbtopk 单块路径在 5.7/gfx906 上不收敛，会把 GPU 打进 TDR |
 | `c10/hip/HIPMallocAsyncAllocator.cpp` | 5.7 的 `hipMallocAsync` 没有默认参数 |
 | `torch/csrc/cuda/Module.cpp` | `hipDeviceProp_t` 无 `uuid` / `regsPerMultiprocessor`，按 `ROCM_COMPAT_HAS_PROP_*` 关掉对应属性导出 |
 | `torch/headeronly/macros/Macros.h` | `CUDA_KERNEL_ASSERT_PRINTF` 等宏把 `blockIdx.x/threadIdx.x` 裸传进 device printf，补回 `static_cast<unsigned int>`（内容同 v2.10.0；`ROCm/pytorch release/2.10` 缺这一步，clang 报 non-scalar arg） |

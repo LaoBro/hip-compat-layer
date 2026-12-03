@@ -41,18 +41,46 @@
 | 性能 | matmul 2048³ 1.9 ms / 9.02 TFLOPS、4096³ 14.2 ms / 9.68 TFLOPS、conv 0.7 ms / 2.64 TFLOPS、`copy_` 767 GB/s（上游 8.64 / 9.71 TFLOPS、897 GB/s） |
 | 相对上游的额外改动 | `KernelUtils.cuh` 升两参模板、新增 `Macros.h` override（10 个 override） |
 
-### GPU 会被某个算子打进 TDR（定位中，**已排除批量 QR**）
+### 已修：`topk` 会把 GPU 打进 TDR（sbtopk 不可用）
 
-现象：跑完一整套能力矩阵后，**下一个进程**在第一次启动 kernel 时就 `0xC0000005` 退出，
-系统日志出现 `amdwddmg 已停止响应并恢复`（TDR），此后任何进程提交 kernel 都报
-`PAL fence isn't ready` / `PAL failed to submit CMD`，连原生 `vecadd.exe` 也崩，只能重启。
+现象：`torch.topk` 调用后 GPU 挂死，进程 `synchronize` 永久阻塞，强杀后任何进程启动 kernel 都
+`0xC0000005`，系统日志 `amdwddmg 已停止响应并恢复`（TDR），只能重启。
 
-**已排除批量线代**：`torch.linalg.qr(4×64×64)` 在 fork 与上游产物上行为完全一致 ——
-都抛 `RuntimeError: HIPBLAS_STATUS_NOT_INITIALIZED when calling hipblasSgeqrfBatched(...)`，
-不崩、不挂、GPU 保持健康。因此「fork 上批量 qr 会挂 GPU」的早期结论**是错的，已撤回**。
+定位过程（三次重启、逐层二分）：
 
-真正触发点收敛在能力矩阵这套用例内（`matrix210.py` 自身报 `MATRIX_OK` 且 exit 0，之后才挂），
-待逐算子 `synchronize` 二分后补结论。
+| 步骤 | 结论 |
+| --- | --- |
+| 整套能力矩阵跑完 + 探活 | 矩阵报 `MATRIX_OK` 且 exit 0，但**下一个进程**首次 launch 即崩（`T()` 不同步，内核排队成功就算过） |
+| 逐算子 `synchronize` 二分 | 卡在 `sort_argsort_topk` |
+| `sort(4×16384)` 单独跑 | 正常，exit 0 |
+| `topk(4×16384, k=5)` 单独跑 | 挂死 |
+| `topk(4×1024, k=5)`（改第一版修复后） | 仍然挂死 |
+
+根因：`TensorTopK.hip` 按 `should_use_multiblock()` 的启发式分流，小/中 slice 走 **sbtopk 单块路径**。
+该路径在这个栈上（HIP 5.7 + gfx906 + wave64）不收敛：radixSelect 内核一直转，GPU 永远不返回。
+与 fork 无关 —— 两棵树的 `TensorTopK.hip` 只在 **mbtopk 的 occupancy 估算**上有差异（5.7 缺
+`regsPerMultiprocessor` / `maxBlocksPerMultiProcessor` 字段，层里给回退值），出问题的 sbtopk 两边一模一样。
+
+修复：override 里让 ROCm 侧一律走 mbtopk（多块路径，带完整 `__syncthreads` 与前缀和）：
+
+```cpp
+#if defined(USE_ROCM)
+  return true;   // sbtopk 在本机任何 slice_size 都死锁
+#endif
+```
+
+验证（重启后实测，全部 exit 0，GPU 保持健康）：
+
+| 用例 | 结果 |
+| --- | --- |
+| `topk(4×1024, k=5)` | ✅ 之前必挂 |
+| `topk(4×16384, k=5)` | ✅ |
+| `topk(1×16384, k=5)` | ✅ 单 slice 边界 |
+| `topk(4×16384, k=100)` | ✅ |
+| `topk(64×4096, k=10)` | ✅ |
+| 数值 vs CPU | 5 组 `value_err = 0.000e+00`，索引集合完全一致 |
+| `sort(4×16384)` | ✅ 未被误伤 |
+| 完整 `matrix210.py` + 探活 | ✅ `MATRIX_OK`，矩阵**之后**探活正常（此前必崩） |
 
 ### fork 裸树的三个前置
 

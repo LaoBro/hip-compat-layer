@@ -363,9 +363,10 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
 | 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
 
-本机还观察到一次 GPU 进 TDR（之后任何进程提交 kernel 都失败，需重启）：`matrix210.py` 报 `MATRIX_OK`
-退出后，下一个进程首次启动 kernel 即 `0xC0000005`。已排除批量 `qr`（fork 与上游都正常抛
-`HIPBLAS_STATUS_NOT_INITIALIZED`），具体触发算子仍在定位。
+`topk` 的坑已修在层里：`TensorTopK.hip` 的 sbtopk（单块路径）在 HIP 5.7 + gfx906（wave64）上不收敛，
+`topk` 会把 GPU 打进 TDR（之后任何进程提交 kernel 都失败，需重启）。override 已让 ROCm 侧一律走
+mbtopk，实测 1024/4096/16384、k=5/100、单 slice 与批量全部通过且数值与 CPU 逐位一致。
+细节与复现见 `VERIFICATION.md`。
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；
 conv 的落差完全来自没有 MIOpen。
