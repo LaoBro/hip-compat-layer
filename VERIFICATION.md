@@ -41,16 +41,18 @@
 | 性能 | matmul 2048³ 1.9 ms / 9.02 TFLOPS、4096³ 14.2 ms / 9.68 TFLOPS、conv 0.7 ms / 2.64 TFLOPS、`copy_` 767 GB/s（上游 8.64 / 9.71 TFLOPS、897 GB/s） |
 | 相对上游的额外改动 | `KernelUtils.cuh` 升两参模板、新增 `Macros.h` override（10 个 override） |
 
-### fork 上的一条硬限制（实测踩到）
+### GPU 会被某个算子打进 TDR（定位中，**已排除批量 QR**）
 
-`torch.linalg.qr` 走 **批量** 路径（输入 `4×64×64`）在 fork 产物上不是抛异常，而是**把 GPU 挂死**：
-进程直接 `0xC0000005` 退出，系统日志连出 3 次 `amdwddmg 已停止响应并恢复`（TDR），此后任何进程
-提交 kernel 都报 `PAL fence isn't ready` / `PAL failed to submit CMD`，连原生 `vecadd.exe` 也崩，
-只能重启机器恢复。
+现象：跑完一整套能力矩阵后，**下一个进程**在第一次启动 kernel 时就 `0xC0000005` 退出，
+系统日志出现 `amdwddmg 已停止响应并恢复`（TDR），此后任何进程提交 kernel 都报
+`PAL fence isn't ready` / `PAL failed to submit CMD`，连原生 `vecadd.exe` 也崩，只能重启。
 
-上游 2.10.0 在同层上是**软失败**（返回 `HIPBLAS_STATUS_NOT_INITIALIZED`，Python 能捕获）。
-所以：**跑 fork 产物时不要碰批量 `qr/lu/solve/inv`**；要做批量线代就回上游 2.10.0，或先把这批算子挡在入口。
-（重启机器后 GPU 恢复正常，训练与性能基准已补齐；该用例未再复跑。）
+**已排除批量线代**：`torch.linalg.qr(4×64×64)` 在 fork 与上游产物上行为完全一致 ——
+都抛 `RuntimeError: HIPBLAS_STATUS_NOT_INITIALIZED when calling hipblasSgeqrfBatched(...)`，
+不崩、不挂、GPU 保持健康。因此「fork 上批量 qr 会挂 GPU」的早期结论**是错的，已撤回**。
+
+真正触发点收敛在能力矩阵这套用例内（`matrix210.py` 自身报 `MATRIX_OK` 且 exit 0，之后才挂），
+待逐算子 `synchronize` 二分后补结论。
 
 ### fork 裸树的三个前置
 
@@ -85,7 +87,7 @@ pwsh -File D:\TheRock-probe\hip-compat-layer\verify.ps1 -Fast -SrcDir D:\TheRock
 
 ## 未覆盖（别当成已验证）
 
-- fork 的训练与性能基准已补齐；批量线代（`qr/lu/solve/inv`）在 fork 上会挂 GPU，见上，未纳入常规回归。
+- fork 的训练与性能基准已补齐；GPU 偶发被某个算子打进 TDR（见上，定位中），复跑前先确认设备可提交 kernel。
 - 批量线代、MIOpen、hipBLASLt 真库、`torch.compile`、分布式在两者上都不支持，见 `MANUAL.md` 第 8 节。
 
 ## 非目标（不在本层范围）

@@ -363,8 +363,9 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
 | 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
 
-fork 上**不要跑批量 `qr/lu/solve/inv`**：本机实测批量 `torch.linalg.qr` 会把 GPU 挂死（连续 TDR，
-之后任何进程提交 kernel 都失败，只能重启），而上游 2.10.0 是返回错误码的软失败。
+本机还观察到一次 GPU 进 TDR（之后任何进程提交 kernel 都失败，需重启）：`matrix210.py` 报 `MATRIX_OK`
+退出后，下一个进程首次启动 kernel 即 `0xC0000005`。已排除批量 `qr`（fork 与上游都正常抛
+`HIPBLAS_STATUS_NOT_INITIALIZED`），具体触发算子仍在定位。
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；
 conv 的落差完全来自没有 MIOpen。
