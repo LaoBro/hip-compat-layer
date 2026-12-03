@@ -22,7 +22,8 @@
 | 数值（vs CPU double） | matmul 512³ 4.11e-05（相对 3.70e-07）、conv2d 5.97e-06、BN/Linear 0 |
 | 训练 | 15 步 conv+bn+SGD，loss 2.2951 → 1.8921，GPU/CPU eval 差 0.0 |
 | 性能 | matmul 2048³ 1.99 ms / 8.64 TFLOPS、4096³ 14.15 ms / 9.71 TFLOPS；`copy_` 897 GB/s |
-| overrides | 9 个（本层 v1.0 起） |
+| overrides | 10 个（2026-12-03 补齐 `KernelUtils.cuh` 两参版与 `TensorTopK.hip` 的 mbtopk 分流） |
+| topk（TDR 修复后） | 5 组全通过、`value_err` 0.000e+00、索引集合一致；`matrix210.py` 之后探活正常，19:00 后无 TDR 事件 |
 
 ## 2. PyTorch fork（`ROCm/pytorch release/2.10`）
 
@@ -87,6 +88,13 @@
 （matmul 2048³ 8.18 TFLOPS、4096³ 9.75 TFLOPS、conv 2.31 TFLOPS、`copy_` 895 GB/s，处于同水平波动）、
 `verify.ps1 -Fast` 全项 PASS。
 
+**上游同样受影响，也已在 `build210` 上重建验证。** 上游树此前没铺这三个 override，`-Verify` 显示
+`KernelUtils.cuh` 与 `TensorTopK.hip` 两个 differ；铺上后重建 256 条边（24.9 分钟，`NINJA_EXIT=0`），
+结果与 fork 一致：topk 5 组 `value_err` 0.000e+00 / 索引集合一致、完整 `matrix210.py` 报 `MATRIX_OK`
+且**紧随其后探活正常**（这正是原先必崩的位置）、`SMOKE_PASS` / `VERIFY2_OK` / `TRAIN_OK` 全绿，
+19:00 之后 TDR 事件 0 条。也就是说这不是 fork 的问题，任何按官方 2.10.0 + 本层编出来的
+`torch_hip.dll` 都会中招，必须带上这个 override。
+
 ### fork 裸树的三个前置
 
 1. `third_party` 40 个 submodule 全空 —— 从已编好的上游树整份拷贝（排除 `.git`）。
@@ -120,7 +128,8 @@ pwsh -File D:\TheRock-probe\hip-compat-layer\verify.ps1 -Fast -SrcDir D:\TheRock
 
 ## 未覆盖（别当成已验证）
 
-- fork 的训练与性能基准已补齐；GPU 偶发被某个算子打进 TDR（见上，定位中），复跑前先确认设备可提交 kernel。
+- fork 的训练与性能基准已补齐。原来"某个算子把 GPU 打进 TDR"已定位为 `topk` 的 sbtopk 路径并修掉
+  （上游、fork 两面都重建验证过）；若日后再见整机挂死，先看 `TensorTopK.hip` 的 override 是否还在。
 - 批量线代、MIOpen、hipBLASLt 真库、`torch.compile`、分布式在两者上都不支持，见 `MANUAL.md` 第 8 节。
 
 ## 非目标（不在本层范围）

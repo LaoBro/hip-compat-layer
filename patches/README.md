@@ -36,6 +36,8 @@ D:\TheRock-probe\build-run.cmd
 
 `overrides/` 里的文件清单（源码树相对路径）：
 
+只铺内容真变了的文件，一致的不碰；铺过的文件 `LastWriteTime` 置为当前时间（`Copy-Item` 会带旧时间戳，可能让 ninja 跳过重编、静默留旧 `.obj`）。代价取决于改谁：单点 `.hip` 是 1 个 TU + 重链接（实测 7 条边 / 1.6 min），`KernelUtils.cuh`、`Macros.h` 这类被广泛包含的头是 256 条边（约 25 min）。
+
 | 文件 | 解决什么 |
 |---|---|
 | `aten/src/ATen/hip/detail/HIPHooks.cpp` | `compiledWithMIOpen()` 改按 `USE_MIOPEN`，否则 conv/BN 会被路由到不存在的 MIOpen |

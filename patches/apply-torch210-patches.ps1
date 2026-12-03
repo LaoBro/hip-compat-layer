@@ -107,6 +107,9 @@ foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
         continue
     }
     Copy-Item -LiteralPath $srcF -Destination $dstF -Force
+    # Copy-Item 会把源文件的 LastWriteTime 一并带过来（override 可能是几天前改的）。
+    # 若目标 .obj 比这个时间新，ninja 会认为"没变"而跳过重编，静默留下旧二进制。
+    (Get-Item -LiteralPath $dstF).LastWriteTime = (Get-Date)
     $now = (Get-FileHash -LiteralPath $dstF -Algorithm SHA256).Hash.ToLower()
     if ($now -ne $expected) { Fail "覆盖后哈希不符: $rel" }
     Write-Host ("  [ok] 覆盖 {0}" -f $rel) -ForegroundColor Green
@@ -133,6 +136,19 @@ if ($Verify) {
 if ($missing -gt 0) {
     Write-Host "`n[warn] 有 {0} 个目标文件缺失：请先跑完 hipify 再执行本脚本" -ForegroundColor Yellow
     exit 2
+}
+
+# 只铺与 overrides 不一致的文件；一致的一律不碰（内容相同也不重写，避免 mtime 变化触发重编）。
+if ($differ -eq 0) {
+    Write-Host "`n本次没有需要覆盖的文件，源码树时间戳未动，不需要重编。" -ForegroundColor Green
+} else {
+    Write-Host "`n本次覆盖了 {0} 个文件（其余 {1} 个一致、未触碰）：" -f $differ, $same -ForegroundColor Cyan
+    $differList | ForEach-Object { "  - $_" }
+    $hdr = $differList | Where-Object { $_ -match '\.(h|cuh|hpp|cpp)$' }
+    if ($hdr) {
+        Write-Host "  含头文件，影响面按包含它的 TU 计：TensorTopK.hip 这类单点 .hip 只重编 1 个 TU（实测 7 条边），" -ForegroundColor Yellow
+        Write-Host "  KernelUtils.cuh / Macros.h 这类被广泛包含的头会牵动 200+ TU（实测 256 条边，约 25 分钟）。" -ForegroundColor Yellow
+    }
 }
 
 Write-Host "`n下一步：D:\TheRock-probe\configure.cmd  然后  build-run.cmd" -ForegroundColor Cyan
