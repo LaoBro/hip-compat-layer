@@ -40,7 +40,7 @@
 | 能力矩阵 | 25 项 OK；2 项预期 FAIL（`torch.compile` 缺 triton、CUDA profiler 不支持 legacy） |
 | 训练 | 15 步 conv+bn+SGD，loss 2.2951 → 1.8921、GPU/CPU eval 差 0.0、1.43 ms/iter、VRAM 69 MB —— **与上游完全一致** |
 | 性能 | matmul 2048³ 1.9 ms / 9.02 TFLOPS、4096³ 14.2 ms / 9.68 TFLOPS、conv 0.7 ms / 2.64 TFLOPS、`copy_` 767 GB/s（上游 8.64 / 9.71 TFLOPS、897 GB/s） |
-| 相对上游的额外改动 | `KernelUtils.cuh` 升两参模板、新增 `Macros.h` override（10 个 override） |
+| 相对上游的额外改动 | `KernelUtils.cuh` 升两参模板（4 个 override，合计 71 行手改） |
 
 ### 已修：`topk` 会把 GPU 打进 TDR（sbtopk 不可用）
 
@@ -134,7 +134,23 @@ ROCm 分支从来没漏改，`release/2.10` 与 `main` 都不需要修；之前�
 | `topk` 5 组 | ✅ 全部 `value_err=0.000e+00`、索引集合一致 |
 | `matrix210.py` + 探活 | ✅ `MATRIX_OK`（仅 triton / profiler 两项预期 FAIL），之后 `ALIVE 0.0` |
 | `verify2.py` | ✅ matmul 4.109e-05、conv 5.971e-06 —— 与迁移前**逐位相同** |
-| `apply-torch210-patches.ps1 -Verify` | ✅ 两份补丁均"已是应用状态"，9 个 override 全一致 |
+| `apply-torch210-patches.ps1 -Verify` | ✅ 两份补丁均"已是应用状态"，4 个 override 全一致 |
+
+### 再削一刀：9 个 override 里 5 个是纯产物（2026-12-04）
+
+用 `patches/hipify-one.ps1` 把每个 override 与 `hipify(它对应的 cuda/ 源)` 逐个对了一遍：
+
+| override | 与 hipify 产物的差异 | 处置 |
+| --- | --- | --- |
+| `HIPBlas.cpp` | 56+/56− | 保留（真手改） |
+| `HIPHooks.cpp` | 8+/0− | 保留 |
+| `KernelUtils.cuh` | 4+/8− | 保留 |
+| `HIPMallocAsyncAllocator.cpp` | 3+/2− | 保留 |
+| `HIPSparseBlas.cpp` / `HIPEvent.h` / `HIPDataType.h` / `Module.cpp` / `Macros.h` | **逐字节一致** | 删除 |
+
+结论：真正需要手改的只有 4 个文件、合计 71 行，其余是当年把 hipify 产出抄了一份进仓库。
+删掉这 5 个之后，两棵树的文件内容不变（所以不需要重编），`apply -Verify` 与 `verify.ps1 -Fast` 均通过。
+
 
 
 
@@ -150,8 +166,8 @@ ROCm 分支从来没漏改，`release/2.10` 与 `main` 都不需要修；之前�
 | 现象 | 根因 | 处理 |
 | --- | --- | --- |
 | `cmtdStore<T,false>` 无匹配（19 处） | fork 改为 `template <typename T, bool wait_for_commit = true>` | override 换成两参版（第二参带默认值，上游仍可编） |
-| `non-scalar arg to printf` | fork 的 `Macros.h` 裸传 `blockIdx.x`，HIP 坐标是位域 | 用上游同内容 `Macros.h` 覆盖（补 12 行 `static_cast<unsigned int>`） |
-| `regsPerMultiprocessor` 未 guard | fork 未跟随 5.7 的 prop 结构 | 层里 `Module.cpp` 整文件 override 自动生效 |
+| `non-scalar arg to printf` | fork 的 `Macros.h` 裸传 `blockIdx.x`，HIP 坐标是位域 | 不需要处理：hipify 生成 `hip/` 版本时自己会补 `static_cast<unsigned int>`（原 override 已删，与产物逐字节一致） |
+| `regsPerMultiprocessor` 未 guard | fork 未跟随 5.7 的 prop 结构 | `Module.cpp` 的 hipify 产物里已按 `ROCM_COMPAT_HAS_PROP_*` 门控（原 override 已删，与产物逐字节一致） |
 | `maxBlocksPerMultiProcessor` 不存在 | HIP 5.7 的 prop 结构里没这个字段，fork 的 `get_items_per_thread` 直接用了它 | `cuda/TensorTopK.cu` 里加 `ROCM_COMPAT_HAS_PROP_REGS` 折算（进 `patches/series`），`hip/TensorTopK.hip` 由 hipify 生成 |
 
 ### 复现

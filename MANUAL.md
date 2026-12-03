@@ -195,7 +195,7 @@ cd <层>\patches
 | 形式 | 内容 | 为什么这样 |
 | --- | --- | --- |
 | `series/*.patch` | 打在**真源文件**上：5 个 CMake 文件 + `aten/src/ATen/native/cuda/TensorTopK.cu` | 有 base、有 diff、有 blame；`git apply --check -R` 可反证与工作树逐字节吻合 |
-| `overrides/`（9 文件 + `MANIFEST.sha256`） | hipify 生成、在 `ROCm/pytorch` 里**根本不存在**的文件 | 没有可打补丁的源文件，只能整文件覆盖；改动前先确认它的 `cuda/` 源头是谁 |
+| `overrides/`（4 文件 + `MANIFEST.sha256`） | hipify 生成、在 `ROCm/pytorch` 里**根本不存在**的文件 | 没有可打补丁的源文件，只能整文件覆盖；改动前先确认它的 `cuda/` 源头是谁 |
 
 判定"已应用"用的是 **overrides 源文件自身的哈希**，`MANIFEST.sha256` 只作记录。改了 override 忘更新清单时，脚本会告警但仍按源文件覆盖（旧版本比 MANIFEST 哈希，会误判"已应用"而静默跳过）。
 
@@ -217,17 +217,18 @@ cd <层>\patches
 - `caffe2/CMakeLists.txt` / `torch/CMakeLists.txt` 各加一次 `rocm_compat_attach()`。
 - `cmake/Dependencies.cmake` 给 `--offload-compress` 加版本门控、把 MIOpen/hipblaslt 移出链接列表。
 - `aten/src/ATen/CMakeLists.txt` 把 `native_miopen`/`miopen` 源列表包进 `if(USE_MIOPEN)`。
-- hipify 产物里的 API 适配（9 个 override）：`HIPBlas.cpp`、`HIPSparseBlas.cpp`、`HIPDataType.h`、
-  `HIPEvent.h`、`KernelUtils.cuh`、`HIPMallocAsyncAllocator.cpp`、`Module.cpp`、
-  `HIPHooks.cpp`、`torch/headeronly/macros/Macros.h`
-  —— **重跑 hipify 会全部丢失，必须用 override 覆盖回去**。（`TensorTopK` 已不在此列：它的改动在 `cuda/TensorTopK.cu`，属于 `series`。）
+- hipify 产物里的 API 适配（4 个 override，合计 71 行）：`HIPBlas.cpp`（56 行）、`KernelUtils.cuh`（12 行）、
+  `HIPHooks.cpp`（8 行）、`HIPMallocAsyncAllocator.cpp`（5 行）
+  —— **重跑 hipify 会全部丢失，必须用 override 覆盖回去**。
+  （`TensorTopK` 的改动在 `cuda/TensorTopK.cu`，属于 `series`；`HIPSparseBlas` / `HIPEvent.h` /
+  `HIPDataType.h` / `Module.cpp` / `Macros.h` 与 `hipify(上游源)` 逐字节一致，已从 override 里删掉。）
 - `KernelUtils.cuh` 是两参模板（`template <typename T, bool wait_for_commit = true>`，含 `if constexpr`），
   对 v2.10.0 的单参调用向后兼容，`ROCm/pytorch release/2.10` 的两参调用才编得过。
-- `Macros.h` 补回 device printf 参数的 `static_cast<unsigned int>`（fork 里裸传 `blockIdx.x`，HIP 坐标是位域，
-  clang 直接报 `non-scalar arg to printf`）；内容与 v2.10.0 相同，对上游是无操作。
+- `Macros.h` 里 device printf 参数的 `static_cast<unsigned int>` 不是我们加的：hipify 自己就会补，
+  删掉这份 override 之后照样编得过。
 
 `verify.ps1` 第 3 节会告诉你：HEAD 是什么、hipify 跑了没有（产物数量）、补丁是"还没打"还是"已打"、
-10 个 override 哈希是否全部一致。
+4 个 override 哈希是否全部一致。
 
 ---
 
@@ -370,7 +371,7 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 训练 | loss 2.2951 → 1.8921、eval 差 0.0、1.43 ms/iter、VRAM 69 MB |
 | 性能 | matmul 2048³ 9.02 TFLOPS、4096³ 9.68 TFLOPS、conv 2.64 TFLOPS、`copy_` 767 GB/s |
 | 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
-| 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
+| 层侧改动 | 0 行 CMake、0 处接口；4 个 override（`KernelUtils.cuh` 升两参）+ 1 处 `.cu` 源码补丁 |
 
 `topk` 那个坑已修在层里，起因是**本层的 override 与 fork 实现错配**，不是上游 bug：层里整文件覆盖
 `hip/TensorTopK.hip`（因为 5.7 缺 `maxBlocksPerMultiProcessor`），覆盖时用的是通用

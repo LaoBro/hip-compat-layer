@@ -36,24 +36,31 @@ D:\TheRock-probe\build-run.cmd
 | 形式 | 覆盖对象 | 为什么 |
 |---|---|---|
 | `series/*.patch` | `cmake/*.cmake`、`caffe2/CMakeLists.txt`、`torch/CMakeLists.txt`、`aten/src/ATen/CMakeLists.txt`、`aten/src/ATen/native/cuda/TensorTopK.cu` | 这些是仓库里的真文件：有 base、有 diff、有 blame。补丁打在**源文件**上，`cuda/*.cu` 改完由 hipify 自动产出 `hip/*.hip` |
-| `overrides/` | 9 个文件，全在 `aten/src/ATen/hip/`、`c10/hip/` 这类 hipify 输出树里 | 这些路径在 `ROCm/pytorch@release/2.10` 里**根本不存在**（只有 `aten/src/ATen/hip/impl`），没有可以打补丁的源文件，只能覆盖 |
+| `overrides/` | 4 个文件，全在 `aten/src/ATen/hip/`、`c10/hip/` 这类 hipify 输出树里 | 这些路径在 `ROCm/pytorch@release/2.10` 里**根本不存在**（只有 `aten/src/ATen/hip/impl`），没有可以打补丁的源文件，只能覆盖 |
 
 判据的意思是：新增一个改动之前，先问"它的上游源文件是什么"。有源文件就改源文件、进 `series`；
 没有源文件（只存在于 hipify 输出里）才允许进 `overrides`，并在下面这张表里写清它的源文件是谁。
 
-## `overrides/` 清单（9 个，全部是 hipify 输出）
+## `overrides/` 清单（4 个，全是 hipify 输出）
 
-| 文件（源码树相对路径） | hipify 源头 | 解决什么 |
-|---|---|---|
-| `aten/src/ATen/hip/detail/HIPHooks.cpp` | `cuda/detail/CUDAHooks.cpp` | `compiledWithMIOpen()` 改按 `USE_MIOPEN`，否则 conv/BN 被路由到不存在的 MIOpen |
-| `aten/src/ATen/hip/HIPBlas.cpp` | `cuda/CUDABlas.cpp` | 5.7 hipBLAS 的枚举/签名适配 |
-| `aten/src/ATen/hip/HIPSparseBlas.cpp` | `cuda/CUDASparseBlas.cpp` | 同上（hipSPARSE 侧） |
-| `aten/src/ATen/hip/HIPDataType.h` | `cuda/CUDADataType.h` | 5.7 的 `hipDataType` 取值不全 |
-| `aten/src/ATen/hip/HIPEvent.h` | `cuda/CUDAEvent.h` | 两参 `hipStreamWaitEvent` 之类 |
-| `aten/src/ATen/native/hip/KernelUtils.cuh` | `native/cuda/KernelUtils.cuh` | `cmtdStore` 两参模板（`wait_for_commit`），设备属性/launch 边界的兼容 |
-| `c10/hip/HIPMallocAsyncAllocator.cpp` | `c10/cuda/CUDAMallocAsyncAllocator.cpp` | 5.7 的 `hipMallocAsync` 没有默认参数 |
-| `torch/csrc/cuda/Module.cpp` | 自身（`.cpp` 被 hipify 原地改写） | `hipDeviceProp_t` 无 `uuid` / `regsPerMultiprocessor`，按 `ROCM_COMPAT_HAS_PROP_*` 关掉对应属性导出 |
-| `torch/headeronly/macros/Macros.h` | 自身 | `CUDA_KERNEL_ASSERT_PRINTF` 把 `blockIdx.x/threadIdx.x` 裸传进 device printf，补回 `static_cast<unsigned int>`（`ROCm/pytorch release/2.10` 缺这一步，clang 报 non-scalar arg） |
+| 文件（源码树相对路径） | hipify 源头 | 手改量 | 解决什么 |
+|---|---|---|---|
+| `aten/src/ATen/hip/HIPBlas.cpp` | `cuda/CUDABlas.cpp` | 56+/56− | 5.7 hipBLAS 的枚举/签名适配 |
+| `aten/src/ATen/hip/detail/HIPHooks.cpp` | `cuda/detail/CUDAHooks.cpp` | 8+/0− | `compiledWithMIOpen()` 改按 `USE_MIOPEN`，否则 conv/BN 被路由到不存在的 MIOpen |
+| `aten/src/ATen/native/hip/KernelUtils.cuh` | `native/cuda/KernelUtils.cuh` | 4+/8− | `cmtdStore` 两参模板（`wait_for_commit`），设备属性/launch 边界的兼容 |
+| `c10/hip/HIPMallocAsyncAllocator.cpp` | `c10/cuda/CUDAMallocAsyncAllocator.cpp` | 3+/2− | 5.7 的 `hipMallocAsync` 没有默认参数 |
+
+"手改量"是对 `hipify(cuda/对应源)` 的 diff 统计，用 `hipify-one.ps1` 可复现。
+
+## 已经删掉的 5 个（因为它们根本不是改动）
+
+`HIPSparseBlas.cpp`、`HIPEvent.h`、`HIPDataType.h`、`Module.cpp`、`Macros.h` 这 5 个，
+逐个与 `hipify(上游源)` 比对后是**逐字节一致**——也就是说它们从来就不是"我们改的东西"，
+只是把 hipify 的产出抄了一份进仓库。删掉之后什么都不用做：跑完 hipify，它们自己就长这样。
+
+这条经验值得记住：**先把候选文件和 `hipify(源)` 对一遍，再决定要不要写补丁**。
+当时 10 个 override 里有 6 个（含 TensorTopK）是纯产物或产物+小改，真正需要手改的只有 4 个；现在 override 只剩这 4 个。
+
 
 ## TensorTopK 为什么从 overrides 搬走了
 
@@ -73,14 +80,14 @@ D:\TheRock-probe\build-run.cmd
 
 ## 注意
 
-- **重跑 hipify 会把这 9 个文件打回自动产出**，所以顺序必须是 `hipify → apply`，不能反过来。
+- **重跑 hipify 会把这 4 个文件打回自动产出**，所以顺序必须是 `hipify → apply`，不能反过来。
 - 改 `hip/*.hip` 之前先看对应的 `cuda/*.cu`：两者都在 fork 里，`.hip` 往往落后于 `.cu`。
 - `overrides/` 是"当前能跑通"的快照。升级 torch 小版本或换 HIP SDK 后，先 `-Verify` 看哪几个文件对不上，再逐个比对差异，不要盲覆盖。
 - 兼容层与这里的改动是配套的：`ROCM_COMPAT_HAS_PROP_UUID/REGS` 由 `rocm-compat/include/rocm-compat/umbrella.h` 提供，缺了它这几个 guard 会退化成"属性全关"。
 - `series` 的真相源是 `LaoBro/pytorch` 的 `hip57-win/2.10` 分支，不是本目录。改了分支要跑 `sync-from-fork.ps1`，
   `-Check` 模式只校验不写盘（CI 用它防止两边分叉）。
 
-## 待办：把这 9 个也搬回源文件
+## 待办：把这 4 个也搬回源文件
 
 每个的走法都一样：把 `overrides/X` 与 `hipify(cuda/对应源)` 对比 → 差异回溯到 `cuda/` 源（用 `#if defined(USE_ROCM)` 或兼容层的宏门控）
 → 进 `series` → 重编 → 跑 `_topk_check` / `matrix210` / `verify2`。

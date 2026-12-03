@@ -19,15 +19,17 @@ MIT 要求保留原始版权与许可声明——上述文件的文件头均已�
 
 ## 2. PyTorch 派生文件（BSD-3-Clause）
 
-`patches/overrides/` 里 9 个文件是 `pytorch/pytorch` v2.10.0 经 `hipify` 生成后的**修改版本**
+`patches/overrides/` 里 4 个文件是 `pytorch/pytorch` v2.10.0 经 `hipify` 生成后的**修改版本**
 （含少量本项目的适配改动）：
 
-- `aten/src/ATen/hip/{HIPBlas.cpp, HIPSparseBlas.cpp, HIPDataType.h, HIPEvent.h}`
+- `aten/src/ATen/hip/HIPBlas.cpp`
 - `aten/src/ATen/hip/detail/HIPHooks.cpp`
 - `aten/src/ATen/native/hip/KernelUtils.cuh`
 - `c10/hip/HIPMallocAsyncAllocator.cpp`
-- `torch/csrc/cuda/Module.cpp`
-- `torch/headeronly/macros/Macros.h`
+
+（原先还有 `HIPSparseBlas.cpp`、`HIPEvent.h`、`HIPDataType.h`、`torch/csrc/cuda/Module.cpp`、
+`torch/headeronly/macros/Macros.h` 五份，经比对确认与 `hipify` 产物逐字节一致、不含本项目改动，
+已删除；它们的派生属性同属 PyTorch 的 BSD-3-Clause。）
 
 上游许可：BSD-3-Clause，Copyright (c) 2016-present, Facebook, Inc. 及其贡献者。
 `patches/series/` 下的补丁（`cmake/*`、`caffe2/CMakeLists.txt`、`torch/CMakeLists.txt`、

@@ -58,6 +58,13 @@ try {
 
     $gen = @(Get-ChildItem -LiteralPath $out -Recurse -File |
              Where-Object { $_.Extension -in '.hip', '.cpp', '.h', '.cuh' })
+    # out-of-place 模式下 hipify 会把原文件也复制一份，真正的产物是"路径变了"的那个
+    if ($gen.Count -gt 1) {
+        $gen = @($gen | Where-Object {
+            $rel = $_.FullName.Substring($out.Length).TrimStart('\', '/') -replace '\\', '/'
+            $rel -ne ($Source -replace '\\', '/')
+        })
+    }
     if ($gen.Count -ne 1) { throw "预期 1 个产物，实际 $($gen.Count) 个：$($gen.Name -join ', ')" }
     $genPath = $gen[0].FullName
     $rel = $genPath.Substring($out.Length).TrimStart('\', '/')
