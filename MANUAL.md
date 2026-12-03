@@ -357,7 +357,14 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 构建 | 530/530 全绿，31.4 分钟（`-j8`），`torch_hip.dll` 349.9 MB / `torch_python.dll` 22.4 MB |
 | 版本 | `torch.__version__=2.10.0`、`torch.version.hip=5.7.32000`、`torch.cuda.device_count()=1` |
 | 冒烟 | `AMD Radeon Pro VII`；matmul 1024² `max_err 2.7e-4`；conv2d 前向 `(4,8,32,32)` + 反向 `True`；`sum=1000.0` |
+| 数值 | matmul 512³ 4.109e-05（相对 3.704e-07）、conv2d 5.971e-06、BN 0.0 —— 与上游逐位一致 |
+| 训练 | loss 2.2951 → 1.8921、eval 差 0.0、1.43 ms/iter、VRAM 69 MB |
+| 性能 | matmul 2048³ 9.02 TFLOPS、4096³ 9.68 TFLOPS、conv 2.64 TFLOPS、`copy_` 767 GB/s |
+| 能力矩阵 | 25 项 OK，2 项预期 FAIL（triton、profiler） |
 | 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
+
+fork 上**不要跑批量 `qr/lu/solve/inv`**：本机实测批量 `torch.linalg.qr` 会把 GPU 挂死（连续 TDR，
+之后任何进程提交 kernel 都失败，只能重启），而上游 2.10.0 是返回错误码的软失败。
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；
 conv 的落差完全来自没有 MIOpen。

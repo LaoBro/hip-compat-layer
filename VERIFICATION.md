@@ -37,7 +37,8 @@
 | 自检 | `verify.ps1 -Fast -SrcDir torch210-amd -BuildDir build210-amd` → 全部 PASS，exit 0 |
 | 数值（vs CPU double） | matmul 512³ 绝对 4.109e-05（相对 3.704e-07）、conv2d 5.971e-06（2.557e-07）、BN 0.0、Linear 0 —— **与上游逐位一致** |
 | 能力矩阵 | 25 项 OK；2 项预期 FAIL（`torch.compile` 缺 triton、CUDA profiler 不支持 legacy） |
-| 训练 / 性能 | **未完成**：数值与矩阵跑完后，`linalg210.py` 触发 GPU 挂死（见下），需重启机器后补跑 `train210.py` / `bench210.py` |
+| 训练 | 15 步 conv+bn+SGD，loss 2.2951 → 1.8921、GPU/CPU eval 差 0.0、1.43 ms/iter、VRAM 69 MB —— **与上游完全一致** |
+| 性能 | matmul 2048³ 1.9 ms / 9.02 TFLOPS、4096³ 14.2 ms / 9.68 TFLOPS、conv 0.7 ms / 2.64 TFLOPS、`copy_` 767 GB/s（上游 8.64 / 9.71 TFLOPS、897 GB/s） |
 | 相对上游的额外改动 | `KernelUtils.cuh` 升两参模板、新增 `Macros.h` override（10 个 override） |
 
 ### fork 上的一条硬限制（实测踩到）
@@ -49,6 +50,7 @@
 
 上游 2.10.0 在同层上是**软失败**（返回 `HIPBLAS_STATUS_NOT_INITIALIZED`，Python 能捕获）。
 所以：**跑 fork 产物时不要碰批量 `qr/lu/solve/inv`**；要做批量线代就回上游 2.10.0，或先把这批算子挡在入口。
+（重启机器后 GPU 恢复正常，训练与性能基准已补齐；该用例未再复跑。）
 
 ### fork 裸树的三个前置
 
@@ -83,7 +85,7 @@ pwsh -File D:\TheRock-probe\hip-compat-layer\verify.ps1 -Fast -SrcDir D:\TheRock
 
 ## 未覆盖（别当成已验证）
 
-- fork 的**训练回归与性能基准**待补（GPU 复位后跑 `train210.py`、`bench210.py` 即可，脚本已参数化为 `TORCH_SRC`/`TORCH_BIN`）。
+- fork 的训练与性能基准已补齐；批量线代（`qr/lu/solve/inv`）在 fork 上会挂 GPU，见上，未纳入常规回归。
 - 批量线代、MIOpen、hipBLASLt 真库、`torch.compile`、分布式在两者上都不支持，见 `MANUAL.md` 第 8 节。
 
 ## 非目标（不在本层范围）
