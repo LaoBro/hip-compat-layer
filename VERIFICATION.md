@@ -86,6 +86,19 @@ fork 的 **mbtopk** 已经按这个尺寸声明（`__shared__ int smem[256]`，�
 中间曾用"ROCm 一律走 mbtopk"（`return true`）绕过，能治症状但代价是大 k 之外的小 topk 也走多块路径；
 现在按真实尺寸修，绕过的分支已撤掉。
 
+这个越界是什么时候进去的（`ROCm/pytorch` 提交史，release/2.10）：
+
+| 时间 | PR | 动作 |
+| --- | --- | --- |
+| 2026-01-20 | #171940 | sbtopk 的 ROCm 专用 `smem[64]` 被去掉，只剩 32（当时聚合用 atomic 打 `smem[0..3]`，32 够用，没问题） |
+| 2026-01-27 | #172517 | 引入 LDS 缓存版 radixSelect（`countRadixUsingMaskDataSmem`），仍用 atomic 聚合 |
+| **2026-02-27** | **#174837** | 换成 `countRadixAggregateCounts` 双缓冲（无 atomic、2 次 `__syncthreads`），**需要 256 个 int**；只把 mbtopk 从 64 改成 256，**sbtopk 漏改** ← bug 诞生点 |
+| 2026-03-12 | #177149 | 又修了同函数 Stage 3 少一次 `__syncthreads` 的竞争（生产环境报 `HSA_STATUS_ERROR_EXCEPTION`） |
+| 2026-04 | #3120/#3121/#3125/#3126 | 整包 revert 再重新 cherry-pick，折腾过一轮 |
+
+`release/2.10` 分支头（今天取的）仍是 `smem[32]` + `smem[256]`，未修。
+
+
 验证（重启后实测，全部 exit 0，GPU 保持健康）：
 
 | 用例 | 结果 |
