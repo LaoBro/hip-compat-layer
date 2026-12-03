@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   把 PyTorch 2.10.0（gfx906 / Windows / HIP SDK 5.7）的源码侧改动打回一棵新树。
 
@@ -14,7 +14,7 @@
                        靠 c10_hip 接入层），必须改源码的进 series，.hip 一律由 hipify
                        从 cuda\ 现生成。脚本保留这段是为了将来真需要时能立刻用。
 
-  前置条件：源码树是 ROCm/pytorch release/2.10（基线 7abad84）。
+  前置条件：源码树与 -Series 目录下 baseline.txt 记录的 commit 一致。
 
 .EXAMPLE
   .\apply-torch210-patches.ps1
@@ -26,12 +26,13 @@
 [CmdletBinding()]
 param(
     [string]$TorchRoot = 'D:\TheRock-probe\torch210',
+    [string]$Series = 'series',
     [switch]$Verify
 )
 
 $ErrorActionPreference = 'Stop'
 $here  = $PSScriptRoot
-$series = Join-Path $here 'series'
+$series = Join-Path $here $Series
 $ovr   = Join-Path $here 'overrides'
 
 if (-not (Test-Path -LiteralPath $TorchRoot)) { throw "源码树不存在: $TorchRoot" }
@@ -53,10 +54,17 @@ function Invoke-Git {
 }
 
 $head = (& git -C $TorchRoot rev-parse --short HEAD 2>$null)
-$expect = '7abad84'
+# 基线从 $series\baseline.txt 里读（第一处 40 位/7 位 hex），不同 series 有各自的基线
+$expect = ''
+$bline = Join-Path $series 'baseline.txt'
+if (Test-Path -LiteralPath $bline) {
+    $m = [regex]::Match([IO.File]::ReadAllText($bline), '(?im)^\s*commit:\s*([0-9a-f]{7,40})')
+    if ($m.Success) { $expect = $m.Groups[1].Value.Substring(0, 7) }
+}
+if (-not $expect) { $expect = '7abad84' }
 Write-Host ("源码树 HEAD: {0}（基线 {1}）" -f $head, $expect)
 if ($head -ne $expect) {
-    Write-Host "[warn] HEAD 与基线不一致，补丁可能打不上（见 baseline.txt）" -ForegroundColor Yellow
+    Write-Host "[warn] HEAD 与基线不一致，补丁可能打不上（见 $Series\baseline.txt）" -ForegroundColor Yellow
 }
 
 # ---------- 1. 源码补丁（series） ----------
@@ -86,7 +94,7 @@ foreach ($p in $patches) {
 $manifestPath = Join-Path $ovr 'MANIFEST.sha256'
 if (-not (Test-Path -LiteralPath $manifestPath)) {
     Write-Host "`n[ok] 没有 overrides：源码侧改动全在 series 里，.hip 由 hipify 现生成" -ForegroundColor Green
-    Write-Host "下一步：跑 hipify（或直接用树里已生成的 .hip），然后 D:\TheRock-probe\build-amd-loop.cmd" -ForegroundColor Cyan
+    Write-Host "下一步：跑 hipify（或直接用树里已生成的 .hip），然后按 baseline.txt 里的 configure 脚本配置构建" -ForegroundColor Cyan
     exit 0
 }
 

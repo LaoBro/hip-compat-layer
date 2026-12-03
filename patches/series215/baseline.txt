@@ -1,0 +1,14 @@
+基线：ROCm/pytorch release/2.15
+commit: b4835f270f29f2eaf38ba7a023b1b5c83dbb7c79
+日期：2026-12-03
+子模块：36 个顶层全部就位（cmake/PreBuildSteps.cmake 会逐个校验 .gitmodules 条目）
+
+构件要求（与本机实测一致）：
+- 宿主 C/CXX 编译器：C:/Program Files/AMD/ROCm/6.1/bin/clang(++).exe（clang 19）
+- HIP 编译器：同上（LoadHIP.cmake 从环境变量 HIP_CLANG_PATH 取，-DCMAKE_HIP_COMPILER 会被覆盖）
+- 头文件 / device lib / 导入库：ROCm 5.7（由 -DCMAKE_HIP_FLAGS=--rocm-path=C:/rocm57 指向）
+- 缺失组件（amd_comgr / miopen / hipblaslt / rocm-core）由 spike215/rocm-shadow 的影子包补齐
+- hipBLASLt 头与链接期桩由本层 include/hipblaslt + src/hipblaslt_stub.cpp 提供
+
+应用顺序：先跑 tools/amd_build/build_amd.py（hipify），再 git apply 本目录补丁，
+最后对改动过的 .cu 单独跑一次 patches/hipify-one.ps1 -Write 重新生成 .hip。

@@ -34,6 +34,12 @@
 
 #if defined(__cplusplus) && (HIP_VERSION_MAJOR < 6)
 
+// clang 19（ROCm 6.1）+ MSVC STL：rocprim 5.7 的 device/device_transform.hpp 里
+// 直接写 std::chrono::high_resolution_clock，自己却没有 #include <chrono>，靠上层传递包含。
+// clang 17 下能凑巧从别的头拿到，19 下丢了，报 "no member named 'high_resolution_clock'"。
+// 在最早的预包含点补一次；<chrono> 是纯宿主头，不产生 device 代码。
+#include <chrono>
+
 // hipblasComplex 的底层类型：5.7 默认给 hipblas 自己的 struct
 // （hipblas/hipblas.h:223），和 hipComplex（= hipFloatComplex = HIP_vector_type<float,2>）
 // 不是同一个类型。于是 hipify 产物里 `reinterpret_cast<const hipComplex*>(...)` 传不进
