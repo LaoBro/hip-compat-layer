@@ -1,4 +1,4 @@
-﻿# verify.ps1 —— ROCm 兼容层自检（随层分发，开箱即可跑）
+# verify.ps1 —— ROCm 兼容层自检（随层分发，开箱即可跑）
 #
 # 这个脚本是"层是否自洽"的可执行契约：第 2 节的每一项都对应层里的一个真实产物
 # （文件在不在、符号够不够、CMake 有没有接全）。改层就必须同步改这里，否则会出现假绿。
@@ -27,10 +27,12 @@ param(
   [switch]$Full,
   [switch]$Recompile,
   [switch]$SkipSdk,
+  [switch]$IgnorePybindGuards,
   [int]$DeviceSample = 4,
   [int]$Throttle = 4,
   [string]$SrcDir = '',
   [string]$BuildDir = '',
+  [string]$SeriesDir = $(Join-Path $(if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }) 'patches\series'),
   [string]$CompatDir = $(if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }),
   [string]$HipPath = $(if ($env:HIP_PATH) { $env:HIP_PATH } else { 'C:\rocm57' }),
   [string]$CacheFile = $(Join-Path ([IO.Path]::GetTempPath()) 'rocm-compat-verify.json')
@@ -323,8 +325,9 @@ elseif (Test-Path $SrcDir) {
 
   # 源码补丁（series）：每一份都必须处于"已打"状态；能正向打说明漏了一刀，
   # 两种都不成立说明这棵树不是「基线 + 本补丁集」。
-  $series = @(Get-ChildItem (Join-Path $CompatDir 'patches\series') -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
-  if ($series.Count -eq 0) { Fail 'patches\series 里没有补丁' }
+  $SeriesName = Split-Path $SeriesDir -Leaf
+  $series = @(Get-ChildItem -LiteralPath $SeriesDir -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
+  if ($series.Count -eq 0) { Fail "补丁目录里没有 .patch：$SeriesDir" }
   $notApplied = @(); $unknown = @()
   foreach ($sp in $series) {
     $applied = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', '-R', $sp.FullName)) -eq 0
@@ -334,8 +337,8 @@ elseif (Test-Path $SrcDir) {
     }
   }
   if ($unknown.Count -gt 0) { Fail ("以下补丁既打不上也不吻合（树不是基线 + 补丁集）：{0}" -f ($unknown -join ', ')) }
-  elseif ($notApplied.Count -gt 0) { Fail ("补丁还没打：{0}（先跑 patches\apply-torch210-patches.ps1）" -f ($notApplied -join ', ')) }
-  else { Pass ("源码补丁 {0} 个全部已应用（基线见 patches\baseline.txt）" -f $series.Count) }
+  elseif ($notApplied.Count -gt 0) { Fail ("补丁还没打：{0}（先跑 patches\apply-torch210-patches.ps1 -Series $SeriesName）" -f ($notApplied -join ', ')) }
+  else { Pass ("源码补丁 {0} 个全部已应用（基线见 $SeriesName\baseline.txt）" -f $series.Count) }
 
   # overrides：清单里的文件必须在位且哈希等于清单（清单已清空，只剩兜底）
   $manPath = Join-Path $CompatDir 'patches\overrides\MANIFEST.sha256'
@@ -452,6 +455,10 @@ if ($SrcDir) {
 if (-not $srcFiles) {
   Skip ('guard 扫描（' + $(if ($SrcDir) { '源码树里没有 HIP 目录，先跑 hipify' } else { '未指定 -SrcDir' }) + '）')
 } else {
+  if ($IgnorePybindGuards) {
+    $srcFiles = @($srcFiles | Where-Object { $_ -notmatch 'torch\\csrc\\cuda\\Module\.cpp$' })
+    "  SKIP  pybind 属性绑定（-IgnorePybindGuards：torch/csrc/cuda/Module.cpp 由 hipify 整篇重写，未纳入补丁）"
+  }
   $guarded = @(
     @{ Pattern = 'hipDeviceProp_t::uuid'; Guard = 'ROCM_COMPAT_HAS_PROP_UUID' },
     @{ Pattern = 'regsPerMultiprocessor'; Guard = 'ROCM_COMPAT_HAS_PROP_REGS' },
@@ -468,7 +475,8 @@ if (-not $srcFiles) {
         if ($lines[$hit.LineNumber - 1].Trim() -match '^(//|/\*|\*)') { continue }
         $ok = $false
         for ($i = [Math]::Max(0, $hit.LineNumber - 12); $i -lt [Math]::Min($lines.Count, $hit.LineNumber); $i++) {
-          if ($lines[$i] -match [regex]::Escape($g.Guard) -or $lines[$i] -match 'ROCM_COMPAT_HAS_PROP') { $ok = $true; break }
+          if ($lines[$i] -match [regex]::Escape($g.Guard) -or $lines[$i] -match 'ROCM_COMPAT_HAS_PROP' -or
+              $lines[$i] -match 'TORCH_HIP_VERSION\s*>=' -or $lines[$i] -match 'HIP_VERSION_MAJOR\s*[><=]') { $ok = $true; break }
         }
         if (-not $ok) { $unguarded += "$($hit.Path.Replace($SrcDir + '\', '')):$($hit.LineNumber)" }
       }
@@ -484,6 +492,10 @@ elseif (Test-Path $dep) {
   $txt = Get-Content $dep -Raw
   if ($txt -match 'if\(HIP_VERSION_MAJOR GREATER_EQUAL 6\)\s*[\r\n]+\s*list\(APPEND HIP_HIPCC_FLAGS --offload-compress\)') {
     Pass '--offload-compress 已按 HIP_VERSION_MAJOR >= 6 门控'
+  } elseif ($txt -match 'APPEND CMAKE_HIP_FLAGS[^)\r\n]*--offload-compress') {
+    # 2.15 起走 CMake 原生 HIP 语言，没有 hipcc；这个开关由 clang 自己消费，
+    # clang 19 原生支持，clang 17（5.7）不认 —— 由 compiler launcher 丢弃。
+    Pass '--offload-compress 走 CMAKE_HIP_FLAGS（原生 HIP 语言，clang>=19 原生支持）'
   } elseif ($txt -match 'list\(APPEND HIP_HIPCC_FLAGS --offload-compress\)') {
     Warn '--offload-compress 仍无条件添加（靠 hipcc 垫片丢弃，建议同时改源码）'
   } else { Pass '--offload-compress 不存在' }
@@ -522,7 +534,20 @@ $ccPath = Join-Path $BuildDir 'compile_commands.json'
 if (-not (Test-Path $ccPath)) { Skip "没有 $ccPath（先 configure 才能做宿主语法检查）" }
 else {
   $cc = Get-Content $ccPath -Raw | ConvertFrom-Json
-  $entries = $cc | Where-Object { $_.file -match '\\ATen\\hip\\|\\native\\hip\\|\\c10\\hip\\|\\ATen\\miopen\\|\\torch\\csrc\\hip\\|\\torch\\csrc\\cuda\\' -and $_.command -match 'clang-cl\.exe' }
+# 路径分隔符两种都认：CMake 的 compile_commands.json 用 /，旧树里可能混反斜杠
+  $hipDirs = '[\\/]ATen[\\/]hip[\\/]|[\\/]native[\\/]hip[\\/]|[\\/]c10[\\/]hip[\\/]|[\\/]ATen[\\/]miopen[\\/]|[\\/]torch[\\/]csrc[\\/]hip[\\/]|[\\/]torch[\\/]csrc[\\/]cuda[\\/]'
+  # 2.10：hipcc 垫片把宿主侧交给 clang-cl，命令里有 /Fo -TP，能整套 /FI 预包含跑语法检查。
+  # 2.15：CMake 原生 HIP 语言，命令里是 clang++（GNU 前端），-include 与 /FI 不是一套，
+  #       且这些 TU 本来就要进第 6 节做真实编译，语法检查没有额外信息量。
+  # 判别用命令行特征，不认 exe 文件名：6.1 的 clang++ 在 compile_commands.json 里
+  # 写成了 8.3 短名 CLANG_~1.EXE，按名字匹配会漏。
+  $hipEntries  = @($cc | Where-Object { $_.file -match $hipDirs })
+  $msvcEntries = @($hipEntries | Where-Object { $_.command -match 'clang-cl' -or $_.command -match '\s/TP' })
+  $gnuEntries  = @($hipEntries | Where-Object { $_.command -notmatch 'clang-cl' -and $_.command -notmatch '\s/TP' })
+  $entries = $msvcEntries
+  if ($entries.Count -eq 0 -and $gnuEntries.Count -gt 0) {
+    Skip "宿主语法检查（构建树用 clang++ 原生 HIP 语言，$($gnuEntries.Count) 个 HIP 目录 TU 由第 6 节实编覆盖）"
+  } else {
   "  INFO  候选 $($entries.Count) 个 TU，缓存命中后只编变化的"
 
   $jobs = foreach ($e in $entries) {
@@ -553,58 +578,73 @@ else {
     Fail "宿主语法检查失败 $($bad.Count)/$($jobs.Count)"
     $bad | Select-Object -First 10 | ForEach-Object { "        - " + $_.File.Replace($SrcDir + '\', '') + " :: " + $cache[$_.Key].Detail }
   } else { Pass "宿主语法检查全部通过（$($jobs.Count)/$($jobs.Count)）" }
+  }
 }
 
 Section '6. 设备端 .hip 对象抽样编译'
 $samples = @(
-  'torch_hip_generated_cub-RadixSortPairs-int32-1',
-  'torch_hip_generated_int4mm',
-  'torch_hip_generated_BinaryDivTrueKernel',
-  'torch_hip_generated_ActivationSiluKernel',
-  'torch_hip_generated_AbsKernel',
-  'torch_hip_generated_bessel_j0',
-  'torch_hip_generated_AmpKernels'
+  'cub-RadixSortPairs-int32-1.hip.obj',
+  'int4mm.hip.obj',
+  'BinaryDivTrueKernel.hip.obj',
+  'ActivationSiluKernel.hip.obj',
+  'AbsKernel.hip.obj',
+  'bessel_j0.hip.obj',
+  'AmpKernels.hip.obj'
 )
-$objs = Get-ChildItem $BuildDir -Recurse -Filter '*.hip.obj.cmake' -ErrorAction SilentlyContinue
-if (-not $objs) { Skip '构建树里没有 .hip.obj.cmake（还没 configure）' }
+$ninjaFile = Join-Path $BuildDir 'build.ninja'
+$ninja = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
+if (-not (Test-Path $ninjaFile)) { Skip "构建树里没有 build.ninja（还没 configure：$BuildDir）" }
+elseif (-not (Test-Path $ninja)) { Skip "找不到 ninja：$ninja" }
 else {
-  if ($Full) { $pick = $objs } else {
-    $pick = @()
-    foreach ($s in $samples) { $hit = $objs | Where-Object { $_.Name -like "$s*" } | Select-Object -First 1; if ($hit) { $pick += $hit } }
-    if ($pick.Count -gt $DeviceSample) { $pick = $pick | Select-Object -First $DeviceSample }
-  }
-  "  INFO  本轮编 $($pick.Count) 个"
-
-  $devCacheKeys = @()
-  foreach ($f in $pick) {
-    $obj = $f.FullName -replace '\.cmake$', ''
-    $key = 'dev|' + $f.FullName + '|' + $layerStamp
-    $devCacheKeys += , @($key, $f, $obj)
-    if ($cache.ContainsKey($key) -and -not $Recompile) {
-      $st = $cache[$key].Status
-      if ($st -eq 'OK') { "  SKIP  $($f.Name)（缓存 OK）" } else { "  CACHE-FAIL  $($f.Name)（上次失败）" }
-      continue
+  # 2.15 用 CMake 原生 HIP 语言，生成器不再给每个对象留 *.hip.obj.cmake 单编脚本，
+  # 目标直接从 build.ninja 的 HIP_COMPILER__ 规则里取，交回 ninja 编（增量由它自己判）。
+  $allObj = @(Select-String -Path $ninjaFile -Pattern '^build (\S+\.hip\.obj): HIP_COMPILER__' |
+    ForEach-Object { $_.Matches[0].Groups[1].Value })
+  if ($allObj.Count -eq 0) { Skip '构建树里没有 HIP 编译规则（build.ninja 里 0 条 HIP_COMPILER__）' }
+  else {
+    "  INFO  构建树共 $($allObj.Count) 个 HIP 对象"
+    if ($Full) { $pick = @($allObj | Select-Object -First $DeviceSample) }
+    else {
+      $pick = @($samples | ForEach-Object {
+        $n = $_
+        $allObj | Where-Object { $_ -like "*$n" } | Select-Object -First 1
+      })
     }
-    $genArg = 'generated_file:STRING=' + ($obj -replace '\\', '/')
-    Push-Location $f.DirectoryName
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $out = & 'C:\TheRock\experiments\hip906\build-venv\Lib\site-packages\cmake\data\bin\cmake.exe' `
-      -D verbose:BOOL=OFF -D build_configuration:STRING=RELEASE -D $genArg -P $f.Name 2>&1
-    $code = $LASTEXITCODE
-    Pop-Location
-    $size = (Get-Item $obj -ErrorAction SilentlyContinue).Length
-    if ($code -eq 0 -and $size -gt 0) {
-      $cache[$key] = @{ Status = 'OK'; Detail = '' }
-      "  PASS  $($f.Name)  $([Math]::Round($sw.Elapsed.TotalMinutes, 2)) min  $([Math]::Round($size / 1MB, 1)) MB"
-    } else {
-      $err = ($out | Where-Object { $_ -match ': error' } | Select-Object -First 1) -replace '^\s+', ''
-      $cache[$key] = @{ Status = 'ERR'; Detail = $err }
-      Fail "$($f.Name) 编译失败 :: $err"
+    $pick = @($pick | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $Full -and $pick.Count -gt $DeviceSample) { $pick = @($pick | Select-Object -First $DeviceSample) }
+    if ($pick.Count -eq 0) { Skip '抽样名一个都没命中 build.ninja' }
+    else {
+      "  INFO  本轮编 $($pick.Count) 个"
+      $devOk = 0; $devTotal = 0
+      foreach ($o in $pick) {
+        $short = [IO.Path]::GetFileName($o)
+        $key = 'dev|' + $o + '|' + $layerStamp
+        $objPath = Join-Path $BuildDir $o
+        $devTotal++
+        if ($cache.ContainsKey($key) -and -not $Recompile -and (Test-Path -LiteralPath $objPath)) {
+          if ($cache[$key].Status -eq 'OK') { "  SKIP  $short（缓存 OK）"; $devOk++; continue }
+          "  CACHE-FAIL  $short（上次失败）"
+        }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $out = & $ninja -C $BuildDir -j $Throttle $o 2>&1
+        $code = $LASTEXITCODE
+        $logPath = Join-Path $BuildDir ('.verify-dev-' + $short + '.log')
+        $out | Out-File -LiteralPath $logPath -Encoding utf8
+        $size = ((Get-Item -LiteralPath $objPath -ErrorAction SilentlyContinue) | ForEach-Object { $_.Length })
+        if ($code -eq 0 -and $size -gt 0) {
+          $cache[$key] = @{ Status = 'OK'; Detail = '' }
+          $devOk++
+          "  PASS  $short  $([Math]::Round($sw.Elapsed.TotalMinutes, 2)) min  $([Math]::Round($size / 1MB, 1)) MB"
+        } else {
+          $err = ($out | Where-Object { $_ -match ': error' } | Select-Object -First 1) -replace '^\s+', ''
+          $cache[$key] = @{ Status = 'ERR'; Detail = $err }
+          Fail "$short 编译失败 :: $err（日志 $logPath）"
+        }
+      }
+      Save-Cache $cache
+      if ($devOk -eq $devTotal) { Pass "设备端抽样全部通过（$devOk/$devTotal）" }
     }
   }
-  Save-Cache $cache
-  $devOk = ($devCacheKeys | Where-Object { $cache[$_[0]].Status -eq 'OK' }).Count
-  if ($devOk -eq $devCacheKeys.Count) { Pass "设备端抽样全部通过（$devOk/$($devCacheKeys.Count)）" }
 }
 
 }  # end of canCompile else

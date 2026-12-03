@@ -66,13 +66,22 @@ function(rocm_compat_attach_stubs target)
   message(STATUS "rocm-compat: 链接期桩 → ${target}: ${_pretty}")
 endfunction()
 
-# 一次性接全：头路径 + /FI umbrella.h + 链接期桩
+# 一次性接全：头路径 + 预包含 umbrella.h + 链接期桩
 function(rocm_compat_attach target)
   if(EXISTS "${ROCM_COMPAT_DIR}/include/rocm-compat/umbrella.h")
+    set(_umbrella "${ROCM_COMPAT_DIR}/include/rocm-compat/umbrella.h")
     target_include_directories(${target} PRIVATE "${ROCM_COMPAT_DIR}/include")
-    # clang-cl 不认 -include（会当成输入文件），必须用 MSVC 风格的 /FI
+    # 预包含的写法随前端变体走，不能一律用 /FI：
+    #   * HIP 语言永远是 GNU 前端（clang++），只认 -include，/FI 会被当输入文件；
+    #   * C/CXX 若用 clang-cl（MSVC 前端）则必须 /FI，GNU 前端同样只能用 -include。
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+      set(_cxx_pre "$<$<COMPILE_LANGUAGE:C,CXX>:/FI${_umbrella}>")
+    else()
+      set(_cxx_pre "$<$<COMPILE_LANGUAGE:C,CXX>:-include;${_umbrella}>")
+    endif()
     target_compile_options(${target} PRIVATE
-      "/FI${ROCM_COMPAT_DIR}/include/rocm-compat/umbrella.h")
+      "$<$<COMPILE_LANGUAGE:HIP>:-include;${_umbrella}>"
+      ${_cxx_pre})
     message(STATUS "rocm-compat: 已接入 ${target}")
   else()
     message(WARNING "rocm-compat: 未找到 ${ROCM_COMPAT_DIR}/include/rocm-compat/umbrella.h，跳过头注入")
