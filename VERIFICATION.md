@@ -35,7 +35,20 @@
 | 设备 | `AMD Radeon Pro VII`（gfx906 / MI50 32G） |
 | 冒烟 | matmul 1024² fp32 `max_err 2.7e-4`；conv2d 前向 `(4,8,32,32)` + 反向 `True`；`sum=1000.0` |
 | 自检 | `verify.ps1 -Fast -SrcDir torch210-amd -BuildDir build210-amd` → 全部 PASS，exit 0 |
+| 数值（vs CPU double） | matmul 512³ 绝对 4.109e-05（相对 3.704e-07）、conv2d 5.971e-06（2.557e-07）、BN 0.0、Linear 0 —— **与上游逐位一致** |
+| 能力矩阵 | 25 项 OK；2 项预期 FAIL（`torch.compile` 缺 triton、CUDA profiler 不支持 legacy） |
+| 训练 / 性能 | **未完成**：数值与矩阵跑完后，`linalg210.py` 触发 GPU 挂死（见下），需重启机器后补跑 `train210.py` / `bench210.py` |
 | 相对上游的额外改动 | `KernelUtils.cuh` 升两参模板、新增 `Macros.h` override（10 个 override） |
+
+### fork 上的一条硬限制（实测踩到）
+
+`torch.linalg.qr` 走 **批量** 路径（输入 `4×64×64`）在 fork 产物上不是抛异常，而是**把 GPU 挂死**：
+进程直接 `0xC0000005` 退出，系统日志连出 3 次 `amdwddmg 已停止响应并恢复`（TDR），此后任何进程
+提交 kernel 都报 `PAL fence isn't ready` / `PAL failed to submit CMD`，连原生 `vecadd.exe` 也崩，
+只能重启机器恢复。
+
+上游 2.10.0 在同层上是**软失败**（返回 `HIPBLAS_STATUS_NOT_INITIALIZED`，Python 能捕获）。
+所以：**跑 fork 产物时不要碰批量 `qr/lu/solve/inv`**；要做批量线代就回上游 2.10.0，或先把这批算子挡在入口。
 
 ### fork 裸树的三个前置
 
@@ -70,6 +83,13 @@ pwsh -File D:\TheRock-probe\hip-compat-layer\verify.ps1 -Fast -SrcDir D:\TheRock
 
 ## 未覆盖（别当成已验证）
 
-- 训练 / 性能基准只在对象 1 上跑过；fork 只做了冒烟，未做数值对照与训练回归。
+- fork 的**训练回归与性能基准**待补（GPU 复位后跑 `train210.py`、`bench210.py` 即可，脚本已参数化为 `TORCH_SRC`/`TORCH_BIN`）。
 - 批量线代、MIOpen、hipBLASLt 真库、`torch.compile`、分布式在两者上都不支持，见 `MANUAL.md` 第 8 节。
-- HIP SDK 6.x、其他架构（gfx908/gfx90a/RDNA）、Linux 均未验证。
+
+## 非目标（不在本层范围）
+
+- **Linux**：ROCm 官方支持 gfx906，不需要这层。
+- **gfx908 / gfx90a（MI100 / MI210）**：官方支持仍在，直接用官方栈。
+- **HIP SDK 6.x 及以上**：新接口本来就齐全，本层是为补 5.7 的缺口而存在。
+
+本层只服务「官方已经不支持、但硬件还在手上」的那一档：**Windows + gfx906 + HIP SDK 5.7**。
