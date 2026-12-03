@@ -82,6 +82,11 @@
 | `sort(4×16384)` | ✅ 未被误伤 |
 | 完整 `matrix210.py` + 探活 | ✅ `MATRIX_OK`，矩阵**之后**探活正常（此前必崩） |
 
+修复后回归（同一套脚本，重建产物）：`SMOKE_PASS`、`VERIFY2_OK`（matmul 4.109e-05 / conv 5.971e-06，
+与修复前逐位相同）、`TRAIN_OK`（loss 2.2951 → 1.8921、1.3 ms/iter、VRAM 69 MB）、`BENCH_OK`
+（matmul 2048³ 8.18 TFLOPS、4096³ 9.75 TFLOPS、conv 2.31 TFLOPS、`copy_` 895 GB/s，处于同水平波动）、
+`verify.ps1 -Fast` 全项 PASS。
+
 ### fork 裸树的三个前置
 
 1. `third_party` 40 个 submodule 全空 —— 从已编好的上游树整份拷贝（排除 `.git`）。
