@@ -330,14 +330,16 @@ elseif (Test-Path $SrcDir) {
     else { Fail '01-torch-source.patch 既打不上也不吻合：这棵树不是 v2.10.0 基线，或 CMake 文件已被别的东西改过' }
   } else { Fail "找不到 $patchPath" }
 
-  # overrides：9 个文件必须在位且哈希等于清单
+  # overrides：清单里的文件必须在位且哈希等于清单
   $manPath = Join-Path $CompatDir 'patches\overrides\MANIFEST.sha256'
   if ((Test-Path $manPath) -and $hipCount -gt 100) {
     $bad = @(); $absent = @(); $ok = 0
+    $list = @()
     foreach ($line in [IO.File]::ReadAllLines($manPath)) {
       if ([string]::IsNullOrWhiteSpace($line)) { continue }
       $parts = $line -split '\s+', 2
       $sha = $parts[0]; $rel = $parts[1].Trim()
+      $list += $rel
       $dst = Join-Path $SrcDir ([IO.Path]::Combine($rel.Split('/')))
       if (-not (Test-Path -LiteralPath $dst)) { $absent += $rel; continue }
       if ((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLower() -eq $sha) { $ok++ } else { $bad += $rel }
@@ -346,7 +348,7 @@ elseif (Test-Path $SrcDir) {
       Fail ("overrides 未对齐：一致 $ok，内容不同 $(@($bad).Count)，缺失 $(@($absent).Count)。先跑 patches\apply-torch210-patches.ps1")
       $bad | Select-Object -First 5 | ForEach-Object { "        - 内容不同：$_" }
       $absent | Select-Object -First 5 | ForEach-Object { "        - 缺失：$_" }
-    } else { Pass "overrides 9 个文件全部落位且哈希一致" }
+    } else { Pass ("overrides {0} 个文件全部落位且哈希一致" -f $list.Count) }
   } else { Skip 'overrides 校验（没有清单或源码树还没 hipify）' }
 } else { Fail "源码树不存在：$SrcDir" }
 

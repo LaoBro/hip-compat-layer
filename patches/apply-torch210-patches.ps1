@@ -74,6 +74,7 @@ if (-not (Test-Path -LiteralPath $manifestPath)) { Fail "缺少 overrides\MANIFE
 
 $same = 0; $differ = 0; $missing = 0
 $differList = @()
+$staleList  = @()
 
 foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -88,7 +89,16 @@ foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
         $missing++; continue
     }
     $cur = (Get-FileHash -LiteralPath $dstF -Algorithm SHA256).Hash.ToLower()
-    if ($cur -eq $sha) { $same++; continue }
+
+    # 以 overrides 源文件的真实哈希为准：MANIFEST 忘了更新时不能把旧文件当成"已应用"。
+    if (-not (Test-Path -LiteralPath $srcF)) { Fail "overrides 里缺少源文件: $rel" }
+    $srcSha = (Get-FileHash -LiteralPath $srcF -Algorithm SHA256).Hash.ToLower()
+    if ($srcSha -ne $sha) {
+        $staleList += $rel
+    }
+    $expected = $srcSha
+
+    if ($cur -eq $expected) { $same++; continue }
 
     $differ++
     $differList += $rel
@@ -98,8 +108,13 @@ foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
     }
     Copy-Item -LiteralPath $srcF -Destination $dstF -Force
     $now = (Get-FileHash -LiteralPath $dstF -Algorithm SHA256).Hash.ToLower()
-    if ($now -ne $sha) { Fail "覆盖后哈希不符: $rel" }
+    if ($now -ne $expected) { Fail "覆盖后哈希不符: $rel" }
     Write-Host ("  [ok] 覆盖 {0}" -f $rel) -ForegroundColor Green
+}
+
+if ($staleList.Count -gt 0) {
+    Write-Host ("`n[warn] MANIFEST 与 overrides 源文件不一致（{0} 个）：本次已按源文件哈希判定，请更新清单" -f $staleList.Count) -ForegroundColor Yellow
+    $staleList | ForEach-Object { "  - $_" }
 }
 
 Write-Host ("`n覆盖清单：一致 {0} / 已覆盖或待覆盖 {1} / 目标缺失 {2}（共 {3}）" -f $same, $differ, $missing, ($same + $differ + $missing))

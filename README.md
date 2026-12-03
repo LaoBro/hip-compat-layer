@@ -3,11 +3,11 @@
 | 分发包信息 | |
 | --- | --- |
 | 包 | hip-compat-layer（HIP SDK 兼容层），v1.0 / 2026-12-03 |
-| 适用 | 已验证：Windows + HIP SDK **5.7**（基准 gfx906）+ PyTorch 2.10.0；**HIP 6.0 适配进行中** |
+| 适用 | 已验证：Windows + HIP SDK **5.7**（基准 gfx906）+ PyTorch 2.10.0 + `ROCm/pytorch release/2.10`（AMD fork）；**HIP 6.0 适配进行中** |
 | 立场 | **非官方项目，与 AMD 无关**。HIP / ROCm 是 Advanced Micro Devices, Inc. 的产品名称 |
 | 许可 | MIT（第三方文件的许可另见 `NOTICE.md`） |
 | 自检 | `pwsh -File verify.ps1`（无参数即可，退出码 0 = 通过；31 个必需文件） |
-| 规模 | 18 个 hipblaslt 头、5 个链接期桩、1 个源码 patch + 9 个 override |
+| 规模 | 18 个 hipblaslt 头、5 个链接期桩、1 个源码 patch + 10 个 override |
 
 一句话：新版 ROCm 工程假设了 6.x 的头、库、符号，Windows 版 HIP SDK 5.7 一样都没有。
 这一层把缺口全收在目录里，**不改业务代码**，靠 `-DROCM_COMPAT_DIR` + 两行 CMake 接入。
@@ -48,7 +48,7 @@ pwsh -File verify.ps1 -SrcDir <树> -BuildDir <构建树>     # 再加构建树�
 | --- | --- |
 | `README.md` | 本页：接入与自检 |
 | `MANUAL.md` | **使用说明书**：逐项解释层里每个文件、章节编号与 `verify.ps1` 输出一致、故障排查表、已知限制、移植指南 |
-| `patches/README.md` | 源码侧补丁的操作卡（`01-torch-source.patch` + 9 个 override） |
+| `patches/README.md` | 源码侧补丁的操作卡（`01-torch-source.patch` + 10 个 override） |
 | `verify.ps1` | 可执行契约：31 项文件 + 符号面断言 + 构建树一致性 |
 | `repair-hipcc.ps1` | 修 `hipcc.bat.bat` 死路径（还原 mtime，不触发重编） |
 
@@ -60,7 +60,7 @@ pwsh -File verify.ps1 -SrcDir <树> -BuildDir <构建树>     # 再加构建树�
 | 桩 | `hipblaslt_stub.cpp`（15 个 C API + 2 个 ext + hipsparse 错误串）、`hipblas_batched_stub.cpp`（16 个 `__imp_` 槽）、`miopen_ops_stub.cpp`（9 个）、`ocml_host_shim.cpp`（28 个）、`pystub.c`（`PyInit__C`） |
 | 垫片 | `bin/hipcc-compat.bat`（绕开 perl，并补默认 `-O2`）、`bin/hipconfig-compat.bat` |
 | 接线 | `cmake/rocm-compat.cmake`：`rocm_compat_attach()` / `rocm_compat_attach_stubs()` / `rocm_compat_stub_sources()`，`ROCM_COMPAT_LINK_STUBS=OFF` 可关桩 |
-| 补丁 | `patches/01-torch-source.patch`（5 个 CMake 文件）+ `overrides/`（9 个 hipify 产物） |
+| 补丁 | `patches/01-torch-source.patch`（5 个 CMake 文件）+ `overrides/`（10 个：9 个 hipify 产物 + 1 个 `Macros.h`） |
 
 ## 已知做不通（详见 MANUAL 第 8 节）
 

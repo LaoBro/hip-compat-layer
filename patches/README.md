@@ -32,7 +32,7 @@ D:\TheRock-probe\build-run.cmd
 | 形式 | 覆盖对象 | 原因 |
 |---|---|---|
 | `01-torch-source.patch` | `cmake/public/LoadHIP.cmake`、`caffe2/CMakeLists.txt`、`torch/CMakeLists.txt`、`cmake/Dependencies.cmake`、`aten/src/ATen/CMakeLists.txt` | 这些文件受 git 跟踪、改动语义清晰，用 patch 最直观，`git apply --check -R` 可反向验证与工作树逐字节吻合 |
-| `overrides/` | 9 个**由 hipify 生成、且未被 git 跟踪**的文件 | 它们的基线是"hipify 自动产出"，不是 git 里的原文；patch 的上下文在别人机器上重跑 hipify 后可能对不上。整文件覆盖 + sha256 清单最稳，代价是这几个文件失去 hipify 自动再生成能力（见下） |
+| `overrides/` | 10 个文件（9 个由 hipify 生成、未被 git 跟踪 + 1 个 `Macros.h`） | 它们的基线是"hipify 自动产出"，不是 git 里的原文；patch 的上下文在别人机器上重跑 hipify 后可能对不上。整文件覆盖 + sha256 清单最稳，代价是这几个文件失去 hipify 自动再生成能力（见下） |
 
 `overrides/` 里的文件清单（源码树相对路径）：
 
@@ -43,14 +43,15 @@ D:\TheRock-probe\build-run.cmd
 | `aten/src/ATen/hip/HIPSparseBlas.cpp` | 同上（hipSPARSE 侧） |
 | `aten/src/ATen/hip/HIPDataType.h` | 5.7 的 `hipDataType` 取值不全 |
 | `aten/src/ATen/hip/HIPEvent.h` | 两参 `hipStreamWaitEvent` 之类 |
-| `aten/src/ATen/native/hip/KernelUtils.cuh` | 设备属性/launch 边界的兼容 |
+| `aten/src/ATen/native/hip/KernelUtils.cuh` | `cmtdStore` 两参模板（`wait_for_commit`），设备属性/launch 边界的兼容 |
 | `aten/src/ATen/native/hip/TensorTopK.hip` | `maxBlocksPerMultiProcessor` 缺失时的折算 |
 | `c10/hip/HIPMallocAsyncAllocator.cpp` | 5.7 的 `hipMallocAsync` 没有默认参数 |
 | `torch/csrc/cuda/Module.cpp` | `hipDeviceProp_t` 无 `uuid` / `regsPerMultiprocessor`，按 `ROCM_COMPAT_HAS_PROP_*` 关掉对应属性导出 |
+| `torch/headeronly/macros/Macros.h` | `CUDA_KERNEL_ASSERT_PRINTF` 等宏把 `blockIdx.x/threadIdx.x` 裸传进 device printf，补回 `static_cast<unsigned int>`（内容同 v2.10.0；`ROCm/pytorch release/2.10` 缺这一步，clang 报 non-scalar arg） |
 
 ## 注意
 
-- **重跑 hipify 会把这 9 个文件打回自动产出**，所以顺序必须是 `hipify → apply`，不能反过来。
+- **重跑 hipify 会把这 10 个文件打回自动产出**，所以顺序必须是 `hipify → apply`，不能反过来。
 - `overrides/` 是"当前能跑通"的快照。升级 torch 小版本或换 HIP SDK 后，先 `-Verify` 看哪几个文件对不上，再逐个比对差异，不要盲覆盖。
 - 兼容层与这里的改动是配套的：`ROCM_COMPAT_HAS_PROP_UUID/REGS` 这类宏由 `rocm-compat/include/rocm-compat/umbrella.h` 提供，缺了兼容层这几个 guard 会退化成"属性全关"。
 - 根目录 `patch-optional-deps.py` 做的 7 处可选依赖降级，已全部包含在 `01-torch-source.patch` 里（其中 5 处在 `LoadHIP.cmake`、2 处在 `Dependencies.cmake`），不需要再单独跑。

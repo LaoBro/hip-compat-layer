@@ -5,7 +5,8 @@
 > 那是被补丁引用且已进构建缓存的接口名，**不随仓库名变**。
 
 适用：**用旧版 HIP SDK（以 5.7 / Windows 为基准）编译"按新版 ROCm 写"的工程**。
-当前唯一完整验证对象是 PyTorch 2.10.0 on Windows 10 + gfx906（MI50 32G）。
+已验证对象：PyTorch 2.10.0（上游 `449b176`）与 `ROCm/pytorch release/2.10`（AMD fork），
+均为 Windows 10 + gfx906（MI50 32G）+ HIP SDK 5.7；fork 侧 530/530 编过并冒烟通过（见 §11）。
 
 本说明书的章节编号与 `verify.ps1` 的输出编号**一一对应**：
 脚本报 `第 2 节 FAIL`，就翻到本文第 2 节看那一项是怎么设计的、坏了会怎样。
@@ -194,7 +195,9 @@ cd <层>\patches
 | 形式 | 内容 | 为什么这样 |
 | --- | --- | --- |
 | `01-torch-source.patch` | 5 个**受 git 跟踪**的 CMake 文件，12 个 hunk | 基线明确（v2.10.0 原文），`git apply` 最干净；已验证正向应用逐字节等于当前工作树，反向 `--check -R` 也通过 |
-| `overrides/`（9 文件 + `MANIFEST.sha256`） | hipify 生成、**不受 git 跟踪**的文件 | 基线是"hipify 自动产出"，别人机器上上下文未必对得上，整文件覆盖最稳 |
+| `overrides/`（10 文件 + `MANIFEST.sha256`） | hipify 生成、**不受 git 跟踪**的文件 | 基线是"hipify 自动产出"，别人机器上上下文未必对得上，整文件覆盖最稳 |
+
+判定"已应用"用的是 **overrides 源文件自身的哈希**，`MANIFEST.sha256` 只作记录。改了 override 忘更新清单时，脚本会告警但仍按源文件覆盖（旧版本比 MANIFEST 哈希，会误判"已应用"而静默跳过）。
 
 **顺序必须是 hipify → apply。** 反了会被 hipify 覆盖。
 
@@ -205,12 +208,17 @@ cd <层>\patches
 - `caffe2/CMakeLists.txt` / `torch/CMakeLists.txt` 各加一次 `rocm_compat_attach()`。
 - `cmake/Dependencies.cmake` 给 `--offload-compress` 加版本门控、把 MIOpen/hipblaslt 移出链接列表。
 - `aten/src/ATen/CMakeLists.txt` 把 `native_miopen`/`miopen` 源列表包进 `if(USE_MIOPEN)`。
-- hipify 产物里的 API 适配（9 个 override）：`HIPBlas.cpp`、`HIPSparseBlas.cpp`、`HIPDataType.h`、
-  `HIPEvent.h`、`KernelUtils.cuh`、`HIPMallocAsyncAllocator.cpp`、`TensorTopK.hip`、`Module.cpp`
+- hipify 产物里的 API 适配（10 个 override）：`HIPBlas.cpp`、`HIPSparseBlas.cpp`、`HIPDataType.h`、
+  `HIPEvent.h`、`KernelUtils.cuh`、`HIPMallocAsyncAllocator.cpp`、`TensorTopK.hip`、`Module.cpp`、
+  `HIPHooks.cpp`、`torch/headeronly/macros/Macros.h`
   —— **重跑 hipify 会全部丢失，必须用 override 覆盖回去**。
+- `KernelUtils.cuh` 是两参模板（`template <typename T, bool wait_for_commit = true>`，含 `if constexpr`），
+  对 v2.10.0 的单参调用向后兼容，`ROCm/pytorch release/2.10` 的两参调用才编得过。
+- `Macros.h` 补回 device printf 参数的 `static_cast<unsigned int>`（fork 里裸传 `blockIdx.x`，HIP 坐标是位域，
+  clang 直接报 `non-scalar arg to printf`）；内容与 v2.10.0 相同，对上游是无操作。
 
 `verify.ps1` 第 3 节会告诉你：HEAD 是什么、hipify 跑了没有（产物数量）、补丁是"还没打"还是"已打"、
-9 个 override 哈希是否全部一致。
+10 个 override 哈希是否全部一致。
 
 ---
 
@@ -341,6 +349,15 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
 | 数值（vs CPU double） | matmul 512³ 绝对 4.11e-05（相对 3.70e-07）、conv2d 5.97e-06（2.56e-07）、BN/Linear 0 |
 | 训练 | 15 步 conv+bn+SGD，loss 2.2951 → 1.8921，GPU/CPU eval 差 0.0 |
 | 性能 | matmul 2048³ 1.99 ms / 8.64 TFLOPS；4096³ 14.15 ms / 9.71 TFLOPS；`copy_` 897 GB/s；conv 0.70 ms |
+
+同层编 `ROCm/pytorch release/2.10`（AMD fork），同一台机器：
+
+| 项 | 结果 |
+| --- | --- |
+| 构建 | 530/530 全绿，31.4 分钟（`-j8`），`torch_hip.dll` 349.9 MB / `torch_python.dll` 22.4 MB |
+| 版本 | `torch.__version__=2.10.0`、`torch.version.hip=5.7.32000`、`torch.cuda.device_count()=1` |
+| 冒烟 | `AMD Radeon Pro VII`；matmul 1024² `max_err 2.7e-4`；conv2d 前向 `(4,8,32,32)` + 反向 `True`；`sum=1000.0` |
+| 层侧改动 | 0 行 CMake、0 处接口；仅 10 个 override（`KernelUtils.cuh` 升两参、新增 `Macros.h`） |
 
 FP32 峰值约 13.4 TFLOPS，matmul 与带宽都接近硬件上限，说明运行时与内核是健康跑的；
 conv 的落差完全来自没有 MIOpen。
