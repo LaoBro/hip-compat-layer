@@ -13,6 +13,10 @@
 | 0006 | `hip/tunable/GemmHipblaslt.h`：给两处越界的 `static_cast<hipDataType>(500 / 33)` 套 `#pragma clang diagnostic push/ignored` | clang 16+ 把 `-Wenum-constexpr-conversion` 从警告升级为硬错误；这两处是喂 linker 的 dummy 值，语义不变 |
 | 0007 | `hip/linalg/HIPSolver.cpp`：拉入 `<rocm-compat/r507/solver.h>` | 5.7 的 hipsolver 用自己的枚举（`hipsolverOperation_t` / `hipsolverFillMode_t`），本文件按 6.x 的 hipblas 枚举写，共 51 处调用要兼容层做同名重载转型 |
 | 0008 | `torch/headeronly/cuda/KernelUtils.h`：`__half2` 的 x/y 改成按位写（`ROCM_COMPAT_HALF2_SET`） | 5.7 的 `__half2.x/y` 是 `unsigned short`（`amd_hip_fp16.h:352`），6.x 才是 `__half`，直接赋值在 5.7 上类型不兼容 |
+| 0009 | `cuda/detail/CUDAHooks.cpp`：`compiledWithMIOpen()` 收进 `#ifdef USE_MIOPEN`，否则返 `false` | 原实现恒返 `AT_ROCM_ENABLED()`（`HIPConfig.h` 里恒 1）。Windows 上没有真 MIOpen，conv 会选到 MIOpen 路径撞桩返回 NotImplemented，默认是直接报错而不回退 |
+| 0010 | `torch/CMakeLists.txt`：①`LIBSHM_SUBDIR` 的选择条件 `if(MSVC)` → `if(MSVC OR WIN32)`；②`torch_python` 目标上补 `rocm_compat_includes` / `rocm_compat_preinclude_cxx` / `rocm_compat_attach_stubs`；③链接分支改成 `if(MSVC OR WIN32)`、斜杠参数仍只在 `if(MSVC)` 内加；④`TORCH_PYTHON_LINK_LIBRARIES` 补 `onnx_proto` | ①clang++ 不定义 `MSVC`，会去编 POSIX 版 libshm（缺 `poll.h`）；②`torch_python` 没吃到 `torch_hip` 的目标级头路径/预包含，缺 `hipblaslt/hipblaslt.h`、`hipEventRecordExternal` 等声明；③`/NODEFAULTLIB:`、`/LIBPATH:` 被 clang++ 当输入文件；④`onnx_library` 这个 interface 只带 `onnx` 不带 `onnx_proto`，`onnx_torch::*` 全 undefined |
+| 0011 | `torch/csrc/utils/device_lazy_init.cpp`：两处 `#ifndef WIN32` → `#if !defined(WIN32) && !defined(_WIN32)` | 同 0004：clang++ 只定义 `_WIN32`，否则 Windows 上也去 include `<pthread.h>` 并调 `pthread_atfork` |
+| 0012 | `torch/csrc/cuda/Module.cpp`：`sharedMemPerMultiprocessor` / `regsPerMultiprocessor` / `uuid` 三处属性注册加 `TORCH_HIP_VERSION >= 601` 门控，5.7 用 `maxSharedMemoryPerMultiProcessor` 或跳过；`__repr__` 里的 `prop.uuid` 同样门控 | 这三个字段 6.1 才进 `hipDeviceProp_t`，5.7 编译期 no member。只影响 `BUILD_PYTHON=ON` 时的 pybind TU |
 
 > 0006 / 0007 改的是 hipify 产物（`aten/src/ATen/hip/**`，git 不跟踪），补丁由
 > `patches\gen-hipfile-patches.py`（脚本里路径按本机写死） 以「剥掉手加块后的 hipify 基线」为对照生成，
@@ -27,6 +31,30 @@
   按 5.7 头文件原声明自动生成（potrs / potrsBatched、ormqr / unmqr、syevd / heevd、
   syevj / heevjBatched 及各自的 _bufferSize）。两版枚举数值刻意对齐（111/112/113、121/122），
   所以转型是值保持的。
+- `include/rocm-compat/umbrella.h`：`__activemask()` / `__match_any_sync()` 的垫片。clang 的 HIP
+  单源编译会**在两个 pass 都对 device 函数体做语义分析**，所以垫片必须两 pass 都可见——
+  device pass 返 `__builtin_amdgcn_read_exec()`，host pass 返 0；`__match_any_sync` 退化成
+  "每 lane 只匹配自己"（只在 `KernelUtils.cuh` 的 warp 内 reduce 用到）。
+- `include/miopen/**` + `src/miopen_api_stub.cpp`：MIOpen 的头/桩（方案 a，见下节）。
+- `cmake/rocm-compat.cmake`：新增 `ROCM_COMPAT_MIOPEN_OPS_STUB` 开关（2.10 的
+  `miopen_ops_stub.cpp` 提供 `at::native::miopen_*` 占位，2.15 编真源会重复定义，故传 OFF）、
+  `rocm_compat_includes()`（只加头路径）、`rocm_compat_preinclude_cxx()`（只对 CXX 预包含 umbrella）。
+
+## 没有 MIOpen 时怎么活下来
+
+官方 ROCm fork 在 Windows 上是"自己把 MIOpen 编出来"（`windows_support.md` 里 MIOpen /
+MIOpen Provider / MIOpen Legacy Plugin 全 ✅），源码里其实没有"不用 MIOpen"的开关：
+`LoadHIP.cmake:58-66` 在 WIN32 下把 `miopen_DIR` 指到 `C:/opt/miopen/lib/cmake/miopen`，
+`:343` 是 `find_package(miopen REQUIRED)`；`Dependencies.cmake:1063/1148`、
+`aten/src/ATen/CMakeLists.txt:716-724`、`HIPHooks.cpp` 的 `compiledWithMIOpen()` 全是无条件的。
+`-DUSE_MIOPEN=OFF` 基本是死开关。
+
+探针采取的是 (a)：给兼容层 vendor 一份 5.7 的 `miopen.h`（`include/miopen/`，附自写的
+`config.h` / `export.h` / `version.h`），用 `spike215/gen-miopen-stub.py` 解析头文件生成
+`src/miopen_api_stub.cpp`（175 个 C API 桩，含手写的 `miopenSetTensorDescriptorV2`、
+`miopenSetConvolutionFindMode`——后者必须在 `extern "C"` 里，否则 C++ 修饰名对不上）。
+conv 实际走回退路径（0009 让 `compiledWithMIOpen()` 返 false），数值与 CPU 一致。
+代价是 conv/RNN 走 ATen 原生实现，性能不是最优；要性能就得真编 MIOpen。
 
 ## 构建期的一个已知构造物
 
@@ -36,22 +64,28 @@
 构建脚本里 `if not exist m.lib copy` 自动补齐），`lld-link` 读它能过，不贡献任何符号。
 等定位到真正的来源再决定是补库还是改 CMake 条件。
 
-## 已知但未纳入补丁的一处
+## 0012 与行尾的一个坑
 
-`torch/csrc/cuda/Module.cpp` 里 `&hipDeviceProp_t::regsPerMultiprocessor` 和 `::uuid`
-在 5.7 上同样不存在，已在本机树里用 `TORCH_HIP_VERSION >= 601` 门控修掉，但**没有做成补丁**：
-hipify 会整篇重写这个文件（`git diff` 里 2666/2658 行，忽略行尾后仍有 65/57 行是 hipify 的改名），
-补丁无法与 hipify 产物共存。它只影响 `BUILD_PYTHON=ON` 的 pybind TU；当前 2.15 探针是
-`-DBUILD_PYTHON=OFF`，不编到。启用 python 时的正确做法：hipify 之后再手工加这两个门控，
-并用 `verify.ps1 -IgnorePybindGuards` 让自检不再报这一处。
+`torch/csrc/**` 下的文件由 hipify **就地改写**，而 hipify 在 Windows 上以文本模式写盘，
+产物是 CRLF（`aten/src/ATen/hip/**` 那份新建的 `.hip` 同样是 CRLF）。索引里是 LF，所以
+`git diff` 会显示整文件变更（忽略行尾后才是真实改动）。因此 0012 这份补丁的行尾写成 CRLF，
+才能和 hipify 产物逐字节对上、`git apply` 严格模式通过。生成方式：
+
+1. 备份手改版；`git checkout -- torch/csrc/cuda/Module.cpp` 还原成干净源；
+2. `hipify-one.ps1 -Source torch/csrc/cuda/Module.cpp -OutFile <tmp>` 得到 hipify 基线；
+3. 与备份做 `git diff --no-index`（两边先统一成 LF 再比），把 hunk 拼上 `a/ b/` 头、
+   整体按 CRLF 落盘；
+4. `git apply --reverse --check` 反检通过。
 
 ## 用法
 
 ```powershell
+# 顺序：先 hipify（整树），再打补丁
 pwsh -File patches\apply-torch210-patches.ps1 -Series patches\series215 -SrcDir D:\TheRock-probe\spike215\torch215
-pwsh -File verify.ps1 -Fast -SrcDir <树> -BuildDir <构建树> -SeriesDir patches\series215 -IgnorePybindGuards
+pwsh -File verify.ps1 -Fast -SrcDir <树> -BuildDir <构建树> -SeriesDir patches\series215
 ```
 
 注意 0002 / 0003 改的是 `.cu`。改完必须对相应文件跑一次 `hipify-one.ps1 -Write`，
 否则 `.hip` 还是旧的，编译看不出变化。0006 / 0007 直接改 `.hip` 产物，必须在 hipify
 之后应用（`apply-torch210-patches.ps1 -Series patches\series215` 放在 hipify 之后即可）。
+0012 改的 `Module.cpp` 也是就地 hipify 的文件，同样只能在 hipify 之后打。

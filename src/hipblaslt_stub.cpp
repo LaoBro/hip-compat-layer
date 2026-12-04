@@ -172,9 +172,13 @@ enum hipsparseStatus_t {
 };
 #endif  // HIPSPARSE_H
 
+// 头文件侧的 rocm-compat/r507/sparse.h 在 HIP 5.7 下已经给了 inline 实现（带真实
+// 状态码文案）。这里只在没有预包含头文件的场合兜底，避免重复定义。
+#if !defined(ROCM_COMPAT_HAS_SPARSE_ERRSTR)
 const char* hipsparseGetErrorString(hipsparseStatus_t /*status*/) {
   return "hipsparse: error string unavailable in ROCm 5.7 (rocm-compat stub)";
 }
+#endif
 
 
 namespace hipblaslt_ext {

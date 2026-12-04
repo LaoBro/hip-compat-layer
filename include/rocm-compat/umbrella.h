@@ -55,6 +55,42 @@
 #include <rocm-compat/r507/stream.h>
 #include <rocm-compat/r507/sparse.h>
 
+// HIP 5.7 的 device 侧没有 __activemask() / __match_any_sync()。torch 2.15 的
+// aten/src/ATen/native/cuda/KernelUtils.cuh 里有一段 ROCm 专用的 fastAtomicAdd 合并路径
+// （hipify 产物 aten/src/ATen/native/hip/KernelUtils.cuh:153/195）直接用了这两个内建，
+// 于是在 5.7 上 Indexing / Repeat / ScatterGatherKernel 三个 .hip 编不过。
+//
+// 这里给两个保守实现：
+//   * __activemask() —— 直接读执行掩码。gfx906 是 wave64，掩码必须是 64 位，用
+//     unsigned long long 返回（CUDART 用 32 位，AMD 上 64 位才对得上 lane 号）。
+//   * __match_any_sync() —— 只把自己这一 lane 标出来，即"每个 lane 都只与自己匹配"。
+//     语义上等价于退化成逐 lane 原子加：结果正确，只是丢掉了合并加速。真正的 match
+//     需要 64 位 shuffle 的位拼接，等有性能需求再补。
+// 注意：clang 的 HIP 单源编译对 device 函数体在 **host pass 里也会做语义分析**
+// （实测报错是 "1 error generated when compiling for host"），所以这两个函数必须在
+// 两个 pass 里都可见；host pass 用一个不调用 AMDGPU 内建的假体，保证不生成代码也没错。
+#if defined(__HIP_DEVICE_COMPILE__)
+#  define ROCM_COMPAT_ACTIVEMASK_BODY return __builtin_amdgcn_read_exec()
+#else
+#  define ROCM_COMPAT_ACTIVEMASK_BODY return 0ull
+#endif
+
+__device__ __forceinline__ unsigned long long __activemask() {
+  ROCM_COMPAT_ACTIVEMASK_BODY;
+}
+
+template <typename T>
+__device__ __forceinline__ unsigned long long __match_any_sync(unsigned long long mask,
+                                                               T /*value*/) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  const unsigned long long lane = __lane_id();
+  return ((mask >> lane) & 1ull) ? (1ull << lane) : 0ull;
+#else
+  (void)mask;
+  return 0ull;
+#endif
+}
+
 #define ROCM_COMPAT_ACTIVE 1
 
 #endif  // __cplusplus && HIP_VERSION_MAJOR < 6

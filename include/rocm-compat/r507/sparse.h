@@ -76,6 +76,7 @@ inline hipsparseStatus_t hipsparseSpSV_solve(hipsparseHandle_t handle,
       handle, opA, alpha, matA, x, y, computeType, alg, spsvDescr, nullptr);
 }
 
+#    define ROCM_COMPAT_HAS_SPARSE_ERRSTR 1
 #    define ROCM_COMPAT_HAS_SPARSE_CONST 1
 #  endif
 #endif

@@ -14,3 +14,4 @@ patches/backup/
 *.user
 Thumbs.db
 desktop.ini
+.push2.status
