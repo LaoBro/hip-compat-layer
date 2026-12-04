@@ -85,7 +85,32 @@ pwsh -File patches\apply-torch210-patches.ps1 -Series patches\series215 -SrcDir 
 pwsh -File verify.ps1 -Fast -SrcDir <树> -BuildDir <构建树> -SeriesDir patches\series215
 ```
 
+补丁集已经进了 fork，日常验收藏更推荐按分支验（不需要再记 12 个文件、也不再依赖"补丁反检"）：
+
+```powershell
+pwsh -File verify.ps1 -Fast -SrcDir <树> -BuildDir <构建树> -Branch hip57-win/2.15 -RepoDir D:\TheRock-probe\fork215
+```
+
+`-Branch` 做的事：以 `baseline.txt` 里的基线 commit 为界，取分支改过的每个**源**文件，就地跑一次 hipify，
+把产物和树里那份逐字节比。所以它同时验证了三件事——分支里没有 hipify 产物、补丁内容确实是树的现状、
+hipify 之后没有任何东西被漏掉。`-SeriesDir` 模式保留着，用于"手上只有补丁、还没有分支"的场合。
+
 注意 0002 / 0003 改的是 `.cu`。改完必须对相应文件跑一次 `hipify-one.ps1 -Write`，
 否则 `.hip` 还是旧的，编译看不出变化。0006 / 0007 直接改 `.hip` 产物，必须在 hipify
 之后应用（`apply-torch210-patches.ps1 -Series patches\series215` 放在 hipify 之后即可）。
 0012 改的 `Module.cpp` 也是就地 hipify 的文件，同样只能在 hipify 之后打。
+
+## fork 分支
+
+补丁集在 `LaoBro/pytorch` 的 `hip57-win/2.15` 分支上，12 个提交与 12 只补丁一一对应
+（0001…0012 顺序相同）。三只补丁在分支上的形态与补丁文件不同，因为分支只接受**源侧**改动：
+
+| 补丁 | 分支上改的文件 |
+| --- | --- |
+| 0006 | `aten/src/ATen/cuda/tunable/GemmHipblaslt.h`（hipify 后即 `.hip` 产物） |
+| 0007 | `aten/src/ATen/native/cuda/linalg/CUDASolver.cpp`（hipify 后即 `HIPSolver.cpp`） |
+| 0012 | `torch/csrc/cuda/Module.cpp`（就地 hipify，补丁里是 hip 名、分支里是 cuda 名） |
+
+这三处的等价性有机械化证明：`verify.ps1 -Branch` 会把分支版本就地 hipify，和实编树里的产物
+逐字节对比（当前 14 个文件全部一致）。
+

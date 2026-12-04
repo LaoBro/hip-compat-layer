@@ -33,6 +33,9 @@ param(
   [string]$SrcDir = '',
   [string]$BuildDir = '',
   [string]$SeriesDir = $(Join-Path $(if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }) 'patches\series'),
+  [string]$Branch = '',                                     # 给了就按「fork 分支 vs 源码树」验，不看 -SeriesDir
+  [string]$RepoDir = 'D:\TheRock-probe\fork215',            # fork 的工作副本（-Branch 模式用）
+  [string]$Python = '',                                     # hipify 用的解释器，留空则按本机默认
   [string]$CompatDir = $(if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }),
   [string]$HipPath = $(if ($env:HIP_PATH) { $env:HIP_PATH } else { 'C:\rocm57' }),
   [string]$CacheFile = $(Join-Path ([IO.Path]::GetTempPath()) 'rocm-compat-verify.json')
@@ -50,6 +53,14 @@ $BuildDir = $BuildDir.Trim().TrimEnd('\', '/')
 $HipPath = ($HipPath.Trim() -replace '\\', '/').TrimEnd('/')
 $compatLeaf = Split-Path $CompatDir -Leaf   # 层目录可能被改名，构建树里的字符串匹配不能写死 rocm-compat
 $isPS7 = $PSVersionTable.PSVersion.Major -ge 7   # 第 5 节用 ForEach-Object -Parallel，5.1 跑不了
+if (-not $Python) {
+  $Python = 'C:\Users\Liu\AppData\Local\Programs\Python\Python311\python.exe'
+  if (-not (Test-Path -LiteralPath $Python)) {
+    $cmd = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $Python = $cmd.Source }
+  }
+}
+if ($Branch -and (Test-Path -LiteralPath $RepoDir)) { $RepoDir = (Resolve-Path -LiteralPath $RepoDir).Path.TrimEnd('\', '/') }
 
 function Get-RealDir([string]$p) {
   # 把 junction / symlink 解析成真实目录，用来判断"两个不同名字是不是同一个层"
@@ -108,6 +119,35 @@ function Invoke-Git {
   $code = $LASTEXITCODE
   $ErrorActionPreference = $prev
   return $code
+}
+
+# 对一个文件就地跑 hipify，返回产物文件与产物相对路径。
+# 用 python 直接调 hipify_python，而不是复用 patches\hipify-one.ps1：那边用人眼看的
+# Write-Host 输出，脚本里没法可靠捕获。
+function Get-Hipified([string]$Rel) {
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ('vfy-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+  $in = Join-Path $tmp 'in'; $out = Join-Path $tmp 'out'
+  $dst = Join-Path $in ($Rel -replace '/', '\')
+  New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+  Copy-Item -LiteralPath (Join-Path $RepoDir ($Rel -replace '/', '\')) -Destination $dst
+  $runner = Join-Path $tmp 'run.py'
+  $py = @"
+import sys
+sys.path.insert(0, r'$RepoDir\torch\utils')
+from hipify import hipify_python as hp
+hp.hipify(project_directory=r'$in', output_directory=r'$out', includes=['*'], show_detailed=False, show_progress=False)
+"@
+  [IO.File]::WriteAllText($runner, $py, (New-Object System.Text.UTF8Encoding($false)))
+  & $Python $runner | Out-Null
+  $all = @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue)
+  # out-of-place 模式下 hipify 会把原文件也复制一份，真正的产物是"路径变了"的那个
+  $prod = $all | Where-Object { ($_.FullName.Substring($out.Length).TrimStart('\', '/') -replace '\\', '/') -ne $Rel } | Select-Object -First 1
+  if (-not $prod) { $prod = $all | Select-Object -First 1 }
+  if (-not $prod) { return $null }
+  return [pscustomobject]@{
+    File    = $prod.FullName
+    RelPath = ($prod.FullName.Substring($out.Length).TrimStart('\', '/') -replace '\\', '/')
+  }
 }
 
 # ---------------------------------------------------------------- 1. 环境
@@ -323,22 +363,68 @@ elseif (Test-Path $SrcDir) {
   elseif ($hipCount -gt 0) { Warn "hipify 产物只有 $hipCount 个文件，像是没跑完" }
   else { Warn "源码树里没有 aten/src/ATen/hip、native/hip、c10/hip —— 还没跑 hipify（overrides 无处落位，configure 会直接失败）" }
 
-  # 源码补丁（series）：每一份都必须处于"已打"状态；能正向打说明漏了一刀，
-  # 两种都不成立说明这棵树不是「基线 + 本补丁集」。
+  # 源码补丁：两种模式
+  #   -SeriesDir（默认）：补丁目录里每份 .patch 都必须处于"已打"状态
+  #   -Branch <ref>     ：分支每个提交改的源文件，其 hipify 产物必须与树里那份逐字节一致
   $SeriesName = Split-Path $SeriesDir -Leaf
-  $series = @(Get-ChildItem -LiteralPath $SeriesDir -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
-  if ($series.Count -eq 0) { Fail "补丁目录里没有 .patch：$SeriesDir" }
-  $notApplied = @(); $unknown = @()
-  foreach ($sp in $series) {
-    $applied = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', '-R', $sp.FullName)) -eq 0
-    if (-not $applied) {
-      $canApply = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', $sp.FullName)) -eq 0
-      if ($canApply) { $notApplied += $sp.Name } else { $unknown += $sp.Name }
+  if ($Branch) {
+    $base = $null
+    $blPath = Join-Path $SeriesDir 'baseline.txt'
+    if (Test-Path -LiteralPath $blPath) {
+      $base = [regex]::Match((Get-Content -LiteralPath $blPath -Raw), 'commit:\s*([0-9a-fA-F]{7,40})').Groups[1].Value
+    }
+    if (-not $base) { Fail "读不到基线 commit（$blPath 里应有 'commit: <sha>'）—— -Branch 模式无法界定改动范围" }
+    else {
+      $tip = (& git -C $RepoDir rev-parse --verify "$Branch^{commit}" 2>$null)
+      if (-not $tip) { Fail "fork 仓库里没有分支 $Branch（-RepoDir=$RepoDir）" }
+      else {
+        $nCommit = (& git -C $RepoDir rev-list --count "$base..$Branch" 2>$null)
+        Pass ("分支 {0} = {1}，相对基线 {2} 共 {3} 个提交" -f $Branch, $tip.Substring(0, 7), $base.Substring(0, 7), $nCommit)
+
+        $changed = @(& git -C $RepoDir diff --name-only "$base..$Branch" 2>$null | Where-Object { $_ })
+        if ($changed.Count -eq 0) { Fail "分支与基线没有差异" }
+
+        # 分支里不该出现 hipify 产物：那些路径由 tools/amd_build/build_amd.py 现生成
+        $hipInBranch = @($changed | Where-Object { $_ -match '^aten/src/ATen/hip/|^aten/src/ATen/native/hip/|^c10/hip/' })
+        if ($hipInBranch.Count -gt 0) { Fail ("分支里提交了 hipify 产物（这些路径应现生成）：" + ($hipInBranch -join ', ')) }
+        else { Pass '分支只改源侧文件，hipify 产物没有入库' }
+
+        $okCount = 0; $mismatch = @(); $noTree = @(); $hipFail = @()
+        foreach ($rel in $changed) {
+          if (-not (Test-Path -LiteralPath (Join-Path $RepoDir ($rel -replace '/', '\')))) { $noTree += $rel; continue }
+          $prod = Get-Hipified $rel
+          if (-not $prod) { $hipFail += $rel; continue }
+          $treeFile = Join-Path $SrcDir ($prod.RelPath -replace '/', '\')
+          if (-not (Test-Path -LiteralPath $treeFile)) { $noTree += "$rel → $($prod.RelPath)"; continue }
+          $ns = (& git diff --no-index --ignore-cr-at-eol --numstat -- $prod.File $treeFile 2>$null) -join ''
+          if ([string]::IsNullOrWhiteSpace($ns)) { $okCount++ }
+          else { $mismatch += "$rel → $($prod.RelPath)" }
+          Remove-Item -LiteralPath $prod.File -Force -ErrorAction SilentlyContinue
+        }
+        if ($hipFail.Count -gt 0) { Fail ("hipify 跑不动这些文件：" + ($hipFail -join ', ')) }
+        if ($mismatch.Count -gt 0) { Fail ("分支的 hipify 产物与树里那份不一致（分支改完没重跑 build_amd.py？）：`n        " + ($mismatch -join "`n        ")) }
+        if ($noTree.Count -gt 0) { Fail ("树里找不到对应产物（树没跑 hipify 或分支改了树里不存在的文件）：`n        " + ($noTree -join "`n        ")) }
+        if ($hipFail.Count -eq 0 -and $mismatch.Count -eq 0 -and $noTree.Count -eq 0) {
+          Pass ("分支 {0} 个文件改动，hipify 产物与树逐字节一致（等价于补丁已全部生效）" -f $okCount)
+        }
+      }
     }
   }
-  if ($unknown.Count -gt 0) { Fail ("以下补丁既打不上也不吻合（树不是基线 + 补丁集）：{0}" -f ($unknown -join ', ')) }
-  elseif ($notApplied.Count -gt 0) { Fail ("补丁还没打：{0}（先跑 patches\apply-torch210-patches.ps1 -Series $SeriesName）" -f ($notApplied -join ', ')) }
-  else { Pass ("源码补丁 {0} 个全部已应用（基线见 $SeriesName\baseline.txt）" -f $series.Count) }
+  else {
+    $series = @(Get-ChildItem -LiteralPath $SeriesDir -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($series.Count -eq 0) { Fail "补丁目录里没有 .patch：$SeriesDir" }
+    $notApplied = @(); $unknown = @()
+    foreach ($sp in $series) {
+      $applied = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', '-R', $sp.FullName)) -eq 0
+      if (-not $applied) {
+        $canApply = (Invoke-Git @('-C', $SrcDir, 'apply', '--check', $sp.FullName)) -eq 0
+        if ($canApply) { $notApplied += $sp.Name } else { $unknown += $sp.Name }
+      }
+    }
+    if ($unknown.Count -gt 0) { Fail ("以下补丁既打不上也不吻合（树不是基线 + 补丁集）：{0}" -f ($unknown -join ', ')) }
+    elseif ($notApplied.Count -gt 0) { Fail ("补丁还没打：{0}（先跑 patches\apply-torch210-patches.ps1 -Series $SeriesName）" -f ($notApplied -join ', ')) }
+    else { Pass ("源码补丁 {0} 个全部已应用（基线见 $SeriesName\baseline.txt）" -f $series.Count) }
+  }
 
   # overrides：清单里的文件必须在位且哈希等于清单（清单已清空，只剩兜底）
   $manPath = Join-Path $CompatDir 'patches\overrides\MANIFEST.sha256'
