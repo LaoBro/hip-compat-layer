@@ -6,6 +6,13 @@
 | --- | --- | --- | --- | --- | --- |
 | 1 | PyTorch 2.10.0 | `v2.10.0` / `449b176` | Win10 22H2 + gfx906（MI50 32G）+ HIP SDK 5.7 | 编过、训过、性能实测 | 2026-12-02 21:41 |
 | 2 | PyTorch fork | `ROCm/pytorch release/2.10` | 同上 | 530/530 编过、冒烟通过 | 2026-12-03 15:43 |
+| 3 | PyTorch 2.15.0 | [`LaoBro/pytorch` `hip57-win/2.15`](https://github.com/LaoBro/pytorch/tree/hip57-win/2.15)，基点 `b4835f2` | 同上（另用 ROCm 6.1 的 clang 19 当编译器） | `torch_cpu / torch_hip / torch_python / caffe2_nvrtc` 编过、`import` 成功、前向算子全过；**反向/AMP/分布式未验** | 2026-12-04 |
+
+> 表内路径（`D:\TheRock-probe\...`）是实验机上的临时目录，保留原始值以对应当时日志；它们不是仓库要求的位置。
+> 现在可复现的入口是：兼容层本仓库 + fork 的 `tools/hip57-win/`（`configure.cmd` / `build.cmd` / `smoke.py` / `numcheck.py`）。
+> 2.15 的完整数据：`torch 2.15.0+gitb4835f2` / `hip 5.7.23472` / `device_count 1` / gfx906 60 CU 32752 MB；
+> 数值对账 conv2d 9.5e-06、conv2d(groups=2) 4.8e-06、matmul 1.1e-04（量级 105）、softmax 3.7e-09、layer_norm 4.8e-07；
+> `verify.ps1 -Branch hip57-win/2.15` 全绿（12 个提交、14 个改动文件 hipify 后逐字节一致）。
 
 判定"通过"的四条，缺一条不记：`ninja` 退出码 0 且全目标完成、`verify.ps1` 全项 PASS（exit 0）、
 `import torch` 后 `cuda.is_available()==True` 且设备枚举正确、跑过 matmul + conv2d（含反向）。

@@ -1,36 +1,43 @@
-# torch 2.10.0 源码侧改动（非兼容层部分）
+# 源码侧改动（非兼容层部分）
 
 兼容层 `rocm-compat/` 管的是**头文件、枚举、缺失的库符号**，它可以整体拷走、与 torch 版本无关。
 这里放的是另一半：**必须落在 PyTorch 源码树里**的改动。没有这些，`torch_hip.dll` 编不出来或跑不起来。
 
+两套补丁并列：`series/` 给 2.10（5 只），`series215/` 给 2.15（12 只，见其 `README.md`）。
+本文以下内容主要讲 2.10 那套；2.15 的取舍与踩坑在 `series215/README.md`。
+
 ```
 patches/
 ├── baseline.txt                    # 基线 commit + fork 分支（补丁集的唯一坐标）
-├── series/                         # 源码补丁，git format-patch 导出，按序号 git apply
+├── series/                         # 2.10 的源码补丁，git format-patch 导出，按序号 git apply
 │   ├── 0001-cmake-configure-*.patch
 │   ├── 0002-topk-*.patch
 │   ├── 0003-c10-attach-rocm-compat-layer-to-c10_hip-*.patch
 │   ├── 0004-KernelUtils-build-__half2-*.patch
 │   └── 0005-CUDAHooks-compiledWithMIOpen-*.patch
+├── series215/                      # 2.15 的 12 只补丁（0001…0012），说明见其 README.md
 ├── sync-from-fork.ps1              # 从 fork 分支重新导出 series（两边不许手工对齐）
 ├── hipify-one.ps1                  # 单文件秒级 hipify（-OutFile 落盘 / -Write 装回树）
-├── apply-torch210-patches.ps1      # 应用 / 校验（幂等）
+├── apply-torch210-patches.ps1      # 应用 / 校验（幂等，两个 series 共用，靠 -Series 指定）
+├── gen-solver-shim.py              # 生成 r507/solver.h 的 enum 转型重载
+├── gen-hipfile-patches.py          # 为 .hip 产物重新生成 0006 / 0007（TORCH_ROOT / PATCH_OUT）
 └── README.md
 ```
 
 ## 怎么用
 
 ```powershell
-git clone --branch release/2.10 https://github.com/ROCm/pytorch D:\TheRock-probe\torch210
+git clone --branch release/2.10 https://github.com/ROCm/pytorch <torch 树>
 # 跑 hipify，产出 aten/src/ATen/hip、c10/hip 等
 
-cd D:\TheRock-probe\hip-compat-layer\patches
+cd <兼容层>\patches
 .\apply-torch210-patches.ps1 -Verify     # 先看会改什么
 .\apply-torch210-patches.ps1             # 应用（重复执行无副作用）
-
-D:\TheRock-probe\configure.cmd           # 必须带 ROCM_COMPAT_DIR，见层根目录 README.md / MANUAL.md
-D:\TheRock-probe\build-run.cmd
 ```
+
+configure 与编译用 fork 里的参数化脚本（`LaoBro/pytorch` 的 `tools/hip57-win/configure.cmd` /
+`build.cmd`），必须带 `-DROCM_COMPAT_DIR=<本目录>`；脚本变量表见该目录 `README.md`。
+2.10 当年用的是探针期的一次性脚本（未入库），上面这套是按 2.15 实测的，2.10 上未逐条复测。
 
 ## 一条判据：这个文件在 ROCm/pytorch 的 git 里存在吗
 
@@ -93,7 +100,7 @@ D:\TheRock-probe\build-run.cmd
 
 ```powershell
 # 只把要看的源文件放进临时目录再跑 hipify，秒级完成（整树跑要几分钟）
-pwsh -File patches/hipify-one.ps1 -Source aten/src/ATen/cuda/CUDABlas.cpp -TorchRoot D:\TheRock-probe\torch210-amd -OutFile $env:TEMP\gen_HIPBlas.cpp
+pwsh -File patches/hipify-one.ps1 -Source aten/src/ATen/cuda/CUDABlas.cpp -TorchRoot <torch 树> -OutFile $env:TEMP\gen_HIPBlas.cpp
 # 装回树里（同时把 mtime 刷成当前时间，下一次 ninja 会重编该 TU）
-pwsh -File patches/hipify-one.ps1 -Source aten/src/ATen/cuda/CUDABlas.cpp -TorchRoot D:\TheRock-probe\torch210-amd -Write
+pwsh -File patches/hipify-one.ps1 -Source aten/src/ATen/cuda/CUDABlas.cpp -TorchRoot <torch 树> -Write
 ```

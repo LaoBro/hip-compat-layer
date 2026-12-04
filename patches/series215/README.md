@@ -19,7 +19,7 @@
 | 0012 | `torch/csrc/cuda/Module.cpp`：`sharedMemPerMultiprocessor` / `regsPerMultiprocessor` / `uuid` 三处属性注册加 `TORCH_HIP_VERSION >= 601` 门控，5.7 用 `maxSharedMemoryPerMultiProcessor` 或跳过；`__repr__` 里的 `prop.uuid` 同样门控 | 这三个字段 6.1 才进 `hipDeviceProp_t`，5.7 编译期 no member。只影响 `BUILD_PYTHON=ON` 时的 pybind TU |
 
 > 0006 / 0007 改的是 hipify 产物（`aten/src/ATen/hip/**`，git 不跟踪），补丁由
-> `patches\gen-hipfile-patches.py`（脚本里路径按本机写死） 以「剥掉手加块后的 hipify 基线」为对照生成，
+> `patches\gen-hipfile-patches.py`（`TORCH_ROOT` / `PATCH_OUT` 两个环境变量，见脚本头）以「剥掉手加块后的 hipify 基线」为对照生成，
 > 形式与普通补丁一致，`git apply` 可以照常打。
 
 ## 兼容层侧的配套改动（不在本目录）
@@ -50,7 +50,7 @@ MIOpen Provider / MIOpen Legacy Plugin 全 ✅），源码里其实没有"不用
 `-DUSE_MIOPEN=OFF` 基本是死开关。
 
 探针采取的是 (a)：给兼容层 vendor 一份 5.7 的 `miopen.h`（`include/miopen/`，附自写的
-`config.h` / `export.h` / `version.h`），用 `spike215/gen-miopen-stub.py` 解析头文件生成
+`config.h` / `export.h` / `version.h`），用 `tools/gen-miopen-stub.py` 解析头文件生成
 `src/miopen_api_stub.cpp`（175 个 C API 桩，含手写的 `miopenSetTensorDescriptorV2`、
 `miopenSetConvolutionFindMode`——后者必须在 `extern "C"` 里，否则 C++ 修饰名对不上）。
 conv 实际走回退路径（0009 让 `compiledWithMIOpen()` 返 false），数值与 CPU 一致。
@@ -60,8 +60,8 @@ conv 实际走回退路径（0009 让 `compiledWithMIOpen()` 返 false），数�
 
 `torch_cpu` 的链接行里出现了一个裸 `-lm.lib`（来源未定位：全树 CMake 与 third_party 里
 搜不到把 `m` 加进链接项的地方，`build.ninja` 里也只在 `torch_cpu` 这一条边出现）。
-当前做法是往构建目录放一个 8 字节的空归档 `m.lib`（`spike215/stub-m.lib`，
-构建脚本里 `if not exist m.lib copy` 自动补齐），`lld-link` 读它能过，不贡献任何符号。
+当前做法是往构建目录放一个 8 字节的空归档 `m.lib`（由 fork 的 `tools/hip57-win/make-stub-m.py`
+生成，`build.cmd` 每次自动补齐），`lld-link` 读它能过，不贡献任何符号。
 等定位到真正的来源再决定是补库还是改 CMake 条件。
 
 ## 0012 与行尾的一个坑
@@ -79,17 +79,27 @@ conv 实际走回退路径（0009 让 `compiledWithMIOpen()` 返 false），数�
 
 ## 用法
 
-```powershell
-# 顺序：先 hipify（整树），再打补丁
-pwsh -File patches\apply-torch210-patches.ps1 -Series patches\series215 -SrcDir D:\TheRock-probe\spike215\torch215
-pwsh -File verify.ps1 -Fast -SrcDir <树> -BuildDir <构建树> -SeriesDir patches\series215
-```
-
-补丁集已经进了 fork，日常验收藏更推荐按分支验（不需要再记 12 个文件、也不再依赖"补丁反检"）：
+两条路，日常走第二条（补丁集已经在 fork 分支上）：
 
 ```powershell
-pwsh -File verify.ps1 -Fast -SrcDir <树> -BuildDir <构建树> -Branch hip57-win/2.15 -RepoDir D:\TheRock-probe\fork215
+# A) 从零 clone + 打补丁
+git clone --branch release/2.15 https://github.com/ROCm/pytorch <torch 树>
+$env:ROCM_COMPAT_DIR = '<兼容层检出>'
+python tools\amd_build\build_amd.py                    # 先整树 hipify
+pwsh -File <兼容层>\patches\apply-torch210-patches.ps1 `
+     -Series <兼容层>\patches\series215 -SrcDir <torch 树>
+pwsh -File <兼容层>\verify.ps1 -Fast -SrcDir <torch 树> -BuildDir <构建树> -SeriesDir <兼容层>\patches\series215
+
+# B) 直接检分支（推荐，不用记 12 个文件、也不依赖"补丁反检"）
+git clone https://github.com/LaoBro/pytorch <fork 检出>
+git -C <fork 检出> switch hip57-win/2.15
+python tools\amd_build\build_amd.py
+pwsh -File <兼容层>\verify.ps1 -Fast -SrcDir <torch 树> -BuildDir <构建树> `
+     -Branch hip57-win/2.15 -RepoDir <fork 检出>
 ```
+
+configure / 编译不看本目录：参数化脚本在 fork 的 `tools/hip57-win/`（`configure.cmd`、`build.cmd`），
+前置件（影子包、MIOpen 桩生成、device lib）在本层 `tools/`，两边 README 都有变量表。
 
 `-Branch` 做的事：以 `baseline.txt` 里的基线 commit 为界，取分支改过的每个**源**文件，就地跑一次 hipify，
 把产物和树里那份逐字节比。所以它同时验证了三件事——分支里没有 hipify 产物、补丁内容确实是树的现状、

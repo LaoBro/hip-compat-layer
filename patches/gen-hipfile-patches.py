@@ -3,11 +3,20 @@
 
 这些文件是 hipify 的输出，git 不跟踪，没法直接 `git diff`。所以在内存里把我们手加的
 行剥掉得到"hipify 基线"，再做 unified diff，输出标准 a/ b/ 形式，apply 时与普通补丁一致。
-"""
-import difflib, os
 
-T = r"D:\TheRock-probe\spike215\torch215"
-OUT = r"D:\TheRock-probe\hip-compat-layer\patches\series215"
+用法（在跑过 hipify 的 torch 树上重生成 0006 / 0007）：
+    set TORCH_ROOT=D:\\path\\to\\torch215
+    set PATCH_OUT=D:\\path\\to\\hip-compat-layer\\patches\\series215
+    python patches\\gen-hipfile-patches.py
+两个变量都可省略：TORCH_ROOT 缺省取当前目录，PATCH_OUT 缺省取本脚本旁边的 series215/。
+"""
+import difflib, os, sys
+
+T = os.environ.get("TORCH_ROOT") or os.getcwd()
+OUT = os.environ.get("PATCH_OUT") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "series215")
+if not os.path.isdir(T):
+    sys.exit("TORCH_ROOT 不存在: %s" % T)
 
 CLANG_GATE = "#if defined(__clang__) && __clang_major__ >= 16"
 PRAGMAS = {
