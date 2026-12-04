@@ -3,13 +3,19 @@
 转发重载，追加到 hip-compat-layer 的 r507/solver.h 里。
 枚举数值在两版 SDK 里是对齐的（111/112/113、121/122），所以转型是值保持的。
 """
-import re, sys
+import os, re, sys
 
-HDR = r"C:\Program Files\AMD\ROCm\5.7\include\hipsolver\internal\hipsolver-compat.h"
-OUT = r"D:\TheRock-probe\spike215\solver-gen.h"
+HERE = os.path.dirname(os.path.abspath(__file__))
+LAYER = os.path.dirname(HERE)
+# 5.7 SDK 位置可用环境变量 ROCM57 覆盖（默认装在 Program Files）
+ROCM = os.environ.get("ROCM57", r"C:\Program Files\AMD\ROCm\5.7")
+HDR = os.path.join(ROCM, "include", "hipsolver", "internal", "hipsolver-compat.h")
+# 输入是编译日志（抓 "no matching function" 得到需要补哪几个家族），输出是生成的头片段，
+# 需要人工并进 include/rocm-compat/r507/solver.h（生成物不自动接线）
+OUT = os.environ.get("SOLVER_OUT", os.path.join(HERE, "solver-gen.h"))
 
 FAMILIES = []
-LOG = r"D:\TheRock-probe\spike215\hipsolver-syntax.log"
+LOG = os.environ.get("HIPSOLVER_LOG", os.path.join(HERE, "hipsolver-syntax.log"))
 DTYPES = []
 for line in open(LOG, encoding="utf-8", errors="replace"):
     m = re.search(r"no matching function for call to '(\w+)'", line)
