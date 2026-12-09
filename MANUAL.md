@@ -441,5 +441,5 @@ rocm-compat/
     └── examples/triton-smoke.py
 ```
 
-层共 57 个文件、约 0.8 MB（不含 `build/` 与 `runtime/bin/`），可整目录拷走。
+层共 101 个文件、约 1.0 MB（不含 `build/` 与 `runtime/bin/`），可整目录拷走。
 `runtime/bin/` 被 `.gitignore` 排除：产物由 `build.ps1` 现编，真实运行库由 `verify-runtime.ps1` 按本机路径就位。
