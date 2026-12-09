@@ -26,6 +26,11 @@ option(ROCM_COMPAT_LINK_STUBS
 option(ROCM_COMPAT_MIOPEN_OPS_STUB
   "注入 at::native::miopen_* 的 throw 占位（仅适用 miopen 源未参与编译的树，如 2.10）" ON)
 
+# 用上真 MIOpen（USE_MIOPEN=ON + MIOPEN_PATH 指向真实安装前缀）时必须关掉，
+# 否则 stub 里的 miopen* C API 定义会和 MIOpen.lib 里的实现重复（LNK2005）。
+option(ROCM_COMPAT_MIOPEN_API_STUB
+  "链接期补 MIOpen C API（桩实现，仅在 SDK 不带 MIOpen 时使用）" ON)
+
 # 每个目标该补哪些桩。
 # torch_hip：新版 aten/hip 无条件引用、而 SDK 里根本不存在的符号。
 # torch_python：OCML 主机侧数学函数 + 模块入口 PyInit__C。
@@ -34,8 +39,10 @@ function(rocm_compat_stub_sources target out_var)
   if("${target}" STREQUAL "torch_hip")
     list(APPEND _srcs
       "${ROCM_COMPAT_DIR}/src/hipblaslt_stub.cpp"
-      "${ROCM_COMPAT_DIR}/src/hipblas_batched_stub.cpp"
-      "${ROCM_COMPAT_DIR}/src/miopen_api_stub.cpp")
+      "${ROCM_COMPAT_DIR}/src/hipblas_batched_stub.cpp")
+    if(ROCM_COMPAT_MIOPEN_API_STUB)
+      list(APPEND _srcs "${ROCM_COMPAT_DIR}/src/miopen_api_stub.cpp")
+    endif()
     if(ROCM_COMPAT_MIOPEN_OPS_STUB)
       list(APPEND _srcs "${ROCM_COMPAT_DIR}/src/miopen_ops_stub.cpp")
     endif()
