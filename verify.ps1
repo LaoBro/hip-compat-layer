@@ -306,6 +306,90 @@ if ($cm) {
   if ($cm -match 'set_source_files_properties.*pystub\.c') { Pass 'pystub.c 的 Python include 是源文件级（避免全量 TU 判脏）' } else { Warn 'pystub.c 的 include 不是源文件级，可能让 torch_python 全量重编' }
 }
 
+# --- 运行期层（runtime/）：顶替 amdhip64_*.dll 的 ABI 层，给预编译二进制用
+# 与上面的编译期层是两种模式：这里不参与编译，只要求"源码面 + 转发表 + 产物"自洽。
+$rt = Join-Path $CompatDir 'runtime'
+$rtFiles = @(
+  'README.md'
+  'src\hip57_runtime_shim.cpp'
+  'src\forwarders.h'
+  'build.ps1'
+  'verify-runtime.ps1'
+  'verify-runtime.py'
+  'gen-forwarders.py'
+  'examples\triton-smoke.py'
+)
+$rtMissing = $rtFiles | Where-Object { -not (Test-Path (Join-Path $rt $_)) }
+if ($rtMissing) { Fail ("运行期层缺文件（{0}/{1}）：{2}" -f $rtMissing.Count, $rtFiles.Count, ($rtMissing -join ', ')) }
+else { Pass "运行期层必需文件齐全（$($rtFiles.Count) 项）" }
+
+$ownSyms = @('hipGetProcAddress', 'hipDriverGetVersion', 'hipGetDevicePropertiesR0600',
+             'hipDrvLaunchKernelEx', 'hipExtGetLastError', 'hipEventRecordWithFlags')
+$shimSrc = Get-Content (Join-Path $rt 'src\hip57_runtime_shim.cpp') -Raw -ErrorAction SilentlyContinue
+if ($shimSrc) {
+  $missOwn = $ownSyms | Where-Object { $shimSrc -notmatch "dllexport[^\r\n]*\b$_\s*\(" }
+  if (-not $missOwn) { Pass '运行期层 6 个手写入口齐全' }
+  else { Fail ("运行期层缺手写入口：" + ($missOwn -join ', ')) }
+  if ($shimSrc -match 'HIP57_PROPS_ABI' -and $shimSrc -match 'TRITON_HIP_PROPS_ABI') {
+    Pass '属性 ABI 开关同时认 HIP57_* 与 TRITON_* 两套名字'
+  } else { Warn '属性 ABI 开关没有双名兼容，旧脚本会用不上' }
+  if ($shimSrc -match 'GetModuleHandleA' -and $shimSrc -match 'LoadLibraryA') {
+    Pass '真实库定位是"已加载优先 + 按名加载"（转发能解析的前提）'
+  } else { Warn '真实库定位可能缺少"已加载优先"，转发会退化成 127' }
+}
+
+$fwCount = 0
+$fw = Get-Content (Join-Path $rt 'src\forwarders.h') -Raw -ErrorAction SilentlyContinue
+if ($fw) {
+  $fwCount = ([regex]::Matches($fw, '/export:')).Count
+  if ($fwCount -ge 100) { Pass "运行期层转发导出 $fwCount 条（>=100）" }
+  else { Warn "运行期层转发只有 $fwCount 条，可能没按目标二进制重新生成" }
+  $clash = $ownSyms | Where-Object { $fw -match [regex]::Escape("export:$_=") }
+  if (-not $clash) { Pass '转发表与 6 个手写入口无重叠（否则 LNK2005 导出冲突）' }
+  else { Fail ("转发表里重复导出了手写入口：" + ($clash -join ', ')) }
+  if ($fw -match '=amdhip57\.') { Pass '转发表目标模块名是 amdhip57（与部署约定一致）' }
+  else { Warn '转发表目标模块名不是 amdhip57，部署时要同步改名' }
+}
+
+# 产物与导出面：只有跑过 build.ps1 才有；分发不带二进制，所以缺产物是 SKIP 不是 FAIL
+$rtBin = Join-Path $rt 'bin'
+$rtDll = Join-Path $rtBin 'amdhip64_compat.dll'
+if (-not (Test-Path $rtDll)) {
+  Skip '运行期层产物（先跑 runtime\build.ps1）'
+} else {
+  $alts = @('amdhip64_compat.dll', 'amdhip64_6.dll', 'amdhip64_7.dll') |
+          Where-Object { Test-Path (Join-Path $rtBin $_) }
+  if ($alts.Count -eq 3) { Pass '运行期层三个部署文件名齐全（compat / _6 / _7）' }
+  else { Fail ("运行期层产物只有：" + ($alts -join ', ')) }
+  $dumpbinRt = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue).Source
+  if (-not $dumpbinRt) {
+    # PATH 里通常没有 MSVC 的 bin，按 VS 安装布局兜一层（BuildTools / Community 都能命中）
+    $dumpbinRt = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' `
+      -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+  }
+  if (-not $dumpbinRt) { Skip '运行期层导出面（PATH 里没有 dumpbin）' }
+  else {
+    $rtOut = & $dumpbinRt /nologo /EXPORTS $rtDll
+    $rtNames = [int]([regex]::Match(($rtOut -join "`n"), '(\d+)\s+number of names')).Groups[1].Value
+    $rtExpect = $fwCount + $ownSyms.Count
+    if ($rtNames -eq $rtExpect) { Pass "运行期层导出 $rtNames 个（转发 $fwCount + 手写 $($ownSyms.Count)）" }
+    else { Fail "运行期层导出 $rtNames 个，应为 $rtExpect（转发 $fwCount + 手写 $($ownSyms.Count)）" }
+  }
+  if ($Full) {
+    $rtProbe = Join-Path $rt 'verify-runtime.py'
+    $realDll = Join-Path $rtBin 'amdhip57.dll'
+    if (-not $Python -or -not (Test-Path $rtProbe)) {
+      Skip '运行期层符号探针（缺 python 或探针脚本）'
+    } elseif (-not (Test-Path $realDll)) {
+      Skip '运行期层符号探针（bin 里没有 amdhip57.dll，跑 verify-runtime.ps1 会自动就位）'
+    } else {
+      & $Python $rtProbe --dll $rtDll --real $realDll --skip-gpu 2>&1 | Select-Object -Last 1
+      if ($LASTEXITCODE -eq 0) { Pass '运行期层符号探针（-Full 模式，跳过 GPU 校验）' }
+      else { Fail "运行期层符号探针失败（退出码 $LASTEXITCODE）" }
+    }
+  }
+}
+
 # --- 垫片必须能在没有 perl 的情况下跑起来
 # 这一步会真的调用 clang++，所以必须有 SDK；-SkipSdk 或无 SDK 时降级为 SKIP
 if (-not $sdkOk) {

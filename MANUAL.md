@@ -177,6 +177,29 @@ IDs have conflicting values` → `Couldn't create blit kernels`。**枚举能过
 | `repair-hipcc.ps1` | 修 `hipcc.bat.bat` 死路径（见第 4 节） |
 | `make-stubs.ps1` | 脱离 CMake 单独编 5 个桩，用来区分"桩源码问题"和"接线问题" |
 
+### 2.6 运行期层 `runtime/`（第二种模式）
+
+上面的 2.1–2.5 都服务于**编译期**：源码在手，层通过 `-I` / `/FI` / `target_sources` 参与编译。
+`runtime/` 解决另一类对象——**二进制已经编好**，只是按新 ROCm 的 DLL 名和 ABI 去找 HIP。它不参与编译，
+只顶替一个 DLL 名字，所以对调用方的源码零要求（triton-windows 就是这样跑起来的）。
+
+| 文件 | 作用 |
+| --- | --- |
+| `src/hip57_runtime_shim.cpp` | 全部逻辑：6 个手写入口 + `Prop57 → Prop63` 布局转换 + 真实库定位 |
+| `src/forwarders.h` | 生成物，119 条 `#pragma comment(linker, "/export:x=amdhip57.x")`，别手改 |
+| `gen-forwarders.py` | 扫目标二进制的导入表 → 重生成转发表与 `missing.txt`（换调用方只改 `--roots`） |
+| `build.ps1` | 一次 `cl /utf-8 /LD`，产出 `bin/amdhip64_{compat,6,7}.dll`（同一二进制三个名字） |
+| `verify-runtime.ps1` | 层自检：产物就位 → 导出面 → 符号探针 → 属性布局（`-SkipGpu` 可只验符号面） |
+| `examples/triton-smoke.py` | 端到端：向量加 + `tl.dot`，与 rocBLAS 对速 |
+
+三个必须记住的约束（都是实测踩出来的）：
+
+1. **转发只解析已加载模块**。`amdhip57.dll` 没进进程时，`GetProcAddress` 返回 127，即使那个符号 5.7 明明有。
+2. **`PATH` 对 `ctypes.CDLL` 无效**。Python 3.8+ 调 `SetDefaultDllDirectories`，依赖只能靠 `os.add_dll_directory`。
+   这会伪装成"同一个 DLL，`LoadLibraryW` 成功、`ctypes.CDLL` 报 126"。
+3. **设备代码格式不属于 ABI**。目标若自带整套新运行库（wheel 里带 `_rocm_sdk_core`），本层最多做到"能枚举设备、
+   能 `hipMalloc`"；kernel 用 7.x 新容器（`.kd` / zstd），5.7 的 HSA 启动即 `hipErrorInvalidDeviceFunction`。这类对象只能重编。
+
 ---
 
 ## 3. 源码树与补丁（对应第 3 节）
@@ -311,9 +334,11 @@ pwsh -File repair-hipcc.ps1 -BuildDir <构建树> [-WhatIf]
    影响 `torch.linalg.{qr,lu_factor,lu_solve,inv,solve}` 的批量调用；
    单矩阵调用、`svd/svdvals/eigh/cholesky/matrix_exp` 不受影响（走 rocSOLVER/hipSOLVER）。
 2. **Windows 版 HIP SDK 没有 MIOpen 和 hipBLASLt**（到 7.1.1 仍是 "Not Available"）：
-   conv 只能 im2col + hipBLAS 回退，性能约为 MIOpen 的 1/2–1/3；hipBLASLt 只是过链接，不会真被调用
-   （`isGloballyDisabledAddmmCudaLt()` 的架构白名单不含 gfx906，强设 `TORCH_BLAS_PREFER_HIPBLASLT=1`
-   会被 `Context.cpp` 覆盖回 `Cublas`）。
+   **MIOpen 已由本机自编补上**（5.7.1 源码 → 362 MB `MIOpen.dll`，conv/BN 前后向已接进 torch 2.15，
+   ResNet18 训练 3.1× / 推理 4.9×，见 `gfx906-windows.md` §12/§13）——但它不在本层里，本层只提供头与桩；
+   用真库时 `ROCM_COMPAT_MIOPEN_API_STUB=OFF`，否则 LNK2005。hipBLASLt 仍然没有，
+   只是过链接，不会真被调用（`isGloballyDisabledAddmmCudaLt()` 的架构白名单不含 gfx906，强设
+   `TORCH_BLAS_PREFER_HIPBLASLT=1` 会被 `Context.cpp` 覆盖回 `Cublas`）。
 3. **`eig` 需要 MAGMA**，未编；`torch.compile` 需要 triton，Windows 没有；
    profiler 需要 kineto，本工程 `USE_KINETO=OFF`；分布式 `USE_DISTRIBUTED=OFF`。
 4. **gfx906 自 ROCm 6.0 起进维护模式**，5.7 是最后一个完整支持版。新 runtime 枚举不到 gfx906
@@ -409,7 +434,12 @@ rocm-compat/
 ├── src/                      5 个桩
 ├── bin/                      hipcc / hipconfig 垫片
 ├── cmake/rocm-compat.cmake   接线
-└── patches/                  series/（源码补丁）+ 三份脚本（apply / sync / hipify-one）
+├── patches/                  series/（源码补丁）+ 三份脚本（apply / sync / hipify-one）
+└── runtime/                  运行期 ABI 层（顶替 amdhip64_*.dll，见 2.6）
+    ├── src/hip57_runtime_shim.cpp + forwarders.h
+    ├── build.ps1 / verify-runtime.{ps1,py} / gen-forwarders.py
+    └── examples/triton-smoke.py
 ```
 
-层共 57 个文件、约 0.8 MB（不含 `build/`），可整目录拷走。
+层共 57 个文件、约 0.8 MB（不含 `build/` 与 `runtime/bin/`），可整目录拷走。
+`runtime/bin/` 被 `.gitignore` 排除：产物由 `build.ps1` 现编，真实运行库由 `verify-runtime.ps1` 按本机路径就位。

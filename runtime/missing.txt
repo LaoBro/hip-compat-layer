@@ -1,0 +1,4 @@
+hipDrvLaunchKernelEx
+hipEventRecordWithFlags
+hipExtGetLastError
+hipGetDevicePropertiesR0600

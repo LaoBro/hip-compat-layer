@@ -4,6 +4,9 @@ build/
 .preflight-cache.json
 rocm-compat-verify.json
 
+# 运行期层的产物与就位的真实运行库（由 build.ps1 / verify-runtime.ps1 从本机重新生成）
+runtime/bin/
+
 # SDK 原文件备份：由 patches/apply-sdk-patches.ps1 从本机 SDK 重新生成，不进版本库
 # （既避免仓库里出现 AMD 原文件的整份副本，也避免和生成物混淆）
 patches/backup/
